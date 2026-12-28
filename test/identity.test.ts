@@ -246,9 +246,8 @@ describe('reset()', () => {
     await wait();
     release();
     await Promise.all([first, second]);
-    const push = await import('../src/push');
-    expect(await push.finishRebind()).toBe(true);
 
+    expect(await store.get(store.KEYS.rebindPending)).toBeNull();
     const last = sentTo(REGISTER).at(-1)!;
     expect(last.body.anonymousId).toBe(await store.get(store.KEYS.anonymousId));
   });

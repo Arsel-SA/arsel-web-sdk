@@ -6,6 +6,23 @@ import type { WebPushConfig } from './types';
 const SUBSCRIPTION_REVOKED = 'REVOKED';
 
 /**
+ * Whatever tells the server who this browser belongs to, or whether it may be sent to, one after the
+ * other and in one tab at a time. Two at once, and an answer for the last person can land after the
+ * logout. Each reads the person when its turn comes, so the last one sent is the last one named.
+ *
+ * Everything awaited in a turn has a time limit, or one of them would stop the rest. A turn must not
+ * wait for another.
+ */
+function inTurn<T>(run: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  const turn = lastTurn.then(() => (locks ? (locks.request('arsel_device', run) as Promise<T>) : run()));
+  lastTurn = turn.catch(() => {});
+  return turn;
+}
+
+let lastTurn: Promise<unknown> = Promise.resolve();
+
+/**
  * VAPID keys arrive base64url; `applicationServerKey` wants raw bytes.
  *
  * Returns the ArrayBuffer rather than the view: TS models `BufferSource` as
@@ -38,6 +55,8 @@ function subscriptionsPath(clientKey: string): string {
 }
 
 const ACTIVATION_TIMEOUT_MS = 10_000;
+/** What the browser itself may take to answer, its push service included. */
+const BROWSER_TIMEOUT_MS = 30_000;
 
 /**
  * How this page gets a service worker, decided once by `init()`:
@@ -119,12 +138,13 @@ function withTimeout<T>(
   timeoutMs: number,
   message: string,
 ): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
   return Promise.race([
     promise,
     new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error(message)), timeoutMs);
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
     }),
-  ]);
+  ]).finally(() => clearTimeout(timer));
 }
 
 async function activeRegistration(
@@ -181,12 +201,13 @@ async function trySubscribe(
   vapidPublicKey: string,
 ): Promise<PushSubscription | null> {
   try {
-    return await registration.pushManager.subscribe({
+    const subscribing = registration.pushManager.subscribe({
       // Non-negotiable: the Push API only accepts a userVisibleOnly subscription
       // in Chrome, and silent push is what the restriction exists to prevent.
       userVisibleOnly: true,
       applicationServerKey: decodeBase64Url(vapidPublicKey),
     });
+    return await withTimeout(subscribing, BROWSER_TIMEOUT_MS, 'the browser did not answer');
   } catch (error) {
     console.error(
       `[arsel] push subscribe failed: ${error instanceof Error ? error.message : error}`,
@@ -201,8 +222,17 @@ async function trySubscribe(
  * Only ever called from a user gesture path — `subscribe()` triggers the
  * permission prompt, and a prompt fired on page load is what gets an origin
  * permanently blocked in Chrome's abusive-notification heuristics.
+ *
+ * `asked`: {@link optOutsSoFar} when the user asked for it. An opt-out made since is the later word.
  */
-export async function subscribe(): Promise<boolean> {
+export function subscribe(asked = optOuts): Promise<boolean> {
+  return inTurn(async () => asked === optOuts && runSubscribe());
+}
+
+let optOuts = 0;
+export const optOutsSoFar = (): number => optOuts;
+
+async function runSubscribe(): Promise<boolean> {
   const [clientKey, baseUrl] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
@@ -228,14 +258,7 @@ export async function subscribe(): Promise<boolean> {
   return sendSubscription(subscription, config.keyVersion);
 }
 
-let sending: Promise<boolean> | null = null;
-
-function sendSubscription(subscription: PushSubscription, keyVersion: number): Promise<boolean> {
-  sending = runSendSubscription(subscription, keyVersion);
-  return sending;
-}
-
-async function runSendSubscription(
+async function sendSubscription(
   subscription: PushSubscription,
   keyVersion: number,
 ): Promise<boolean> {
@@ -298,9 +321,14 @@ async function runSendSubscription(
  * non-resurrectable — a later register for this installation will not undo it.
  * Distinct from `reset()`, which never touches push.
  */
-export async function optOut(): Promise<boolean> {
-  // A first registration still on its way would land after this and leave the browser subscribed.
-  if (!(await get<string>(KEYS.deviceSecret))) await Promise.allSettled([registerPromise, sending]);
+export function optOut(): Promise<boolean> {
+  optOuts += 1;
+  return inTurn(runOptOut);
+}
+
+async function runOptOut(): Promise<boolean> {
+  // Subscribed, and the secret is gone: the server goes on sending until it hears this with a new one.
+  if ((await get<string>(KEYS.endpoint)) && !(await get<string>(KEYS.deviceSecret))) await registerAgain();
   const [clientKey, baseUrl, installationId, deviceSecret] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
@@ -309,7 +337,9 @@ export async function optOut(): Promise<boolean> {
   ]);
   if (!clientKey || !baseUrl) return false;
   if (!installationId || !deviceSecret) {
-    // Never registered — there is nothing server-side to revoke.
+    // Never registered — there is nothing server-side to revoke, only a later automatic
+    // subscription to hold back.
+    if (!(await get<string>(KEYS.endpoint))) await set(KEYS.subscriptionStatus, SUBSCRIPTION_REVOKED);
     return false;
   }
 
@@ -340,7 +370,11 @@ export async function optOut(): Promise<boolean> {
  * and it never prompts: permission is already granted at this point, so
  * `subscribe()` resolves without user interaction.
  */
-export async function reconcile(): Promise<void> {
+export function reconcile(): Promise<void> {
+  return inTurn(runReconcile);
+}
+
+async function runReconcile(): Promise<void> {
   if (mode === 'none') return;
   if (!isSupported() || Notification.permission !== 'granted') return;
 
@@ -349,6 +383,9 @@ export async function reconcile(): Promise<void> {
     get<string>(KEYS.baseUrl),
   ]);
   if (!clientKey || !baseUrl) return;
+  // Opted out before there was anything to revoke. The server does not know, so nothing may subscribe
+  // this browser but the user.
+  if (!(await get<string>(KEYS.deviceSecret)) && (await get<string>(KEYS.subscriptionStatus)) === SUBSCRIPTION_REVOKED) return;
 
   const { body: config } = await getJson<WebPushConfig>(
     baseUrl,
@@ -363,14 +400,16 @@ export async function reconcile(): Promise<void> {
     // Opportunistic maintenance; a broken worker surfaces on promptForPush().
     return;
   }
-  const existing = await registration.pushManager.getSubscription();
+  const existing = await readSubscription(registration);
   const knownVersion = await get<number>(KEYS.vapidKeyVersion);
 
   if (existing && knownVersion === config.keyVersion) return;
 
   // The old subscription must go first: `subscribe()` with a different
   // applicationServerKey throws InvalidStateError while one is still live.
-  if (existing) await existing.unsubscribe().catch(() => false);
+  if (existing) {
+    await withTimeout(existing.unsubscribe(), BROWSER_TIMEOUT_MS, 'the browser did not answer').catch(() => false);
+  }
 
   const fresh = await trySubscribe(registration, config.vapidPublicKey);
   if (!fresh) return;
@@ -410,29 +449,22 @@ export async function isSubscribed(): Promise<boolean> {
  * refusal to prompt on load is what keeps an origin out of Chrome's abusive-
  * notification heuristics, and this path must not become a back door to it.
  *
- * Single-flighted: `promptForPush()` racing `init()` must not post twice, which
- * would mint a second `deviceSecret` and strand the first.
+ * Asks for the secret again when its turn comes: `promptForPush()` racing `init()` must not post twice,
+ * which would mint a second `deviceSecret` and strand the first.
  */
-export function registerDevice(): Promise<boolean> {
-  registerPromise ??= runRegisterDevice().finally(() => {
-    registerPromise = null;
-  });
-  return registerPromise;
+export async function registerDevice(): Promise<boolean> {
+  const registered = async () => Boolean(await get<string>(KEYS.deviceSecret));
+  return (await registered()) || inTurn(async () => (await registered()) || registerWithoutPush());
 }
 
-let registerPromise: Promise<boolean> | null = null;
-
-async function runRegisterDevice(): Promise<boolean> {
-  const [clientKey, baseUrl, anon] = await Promise.all([
+async function registerWithoutPush(): Promise<boolean> {
+  const [clientKey, baseUrl, anon, subscribed] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
     anonymousId(),
+    get<string>(KEYS.endpoint),
   ]);
   if (!clientKey || !baseUrl) return false;
-
-  // Already registered by a push subscription: that path mints the same
-  // identifiers, and re-posting would be a pointless second write.
-  if (await get<string>(KEYS.deviceSecret)) return true;
 
   let installationId = await get<string>(KEYS.installationId);
   if (!installationId) {
@@ -440,7 +472,10 @@ async function runRegisterDevice(): Promise<boolean> {
     await set(KEYS.installationId, installationId);
   }
 
-  const response = await postInAppOnly(clientKey, baseUrl, installationId, anon);
+  // Subscribed, but this page has no worker to read it from, or the organization switched web push
+  // off since: move the browser and say nothing about its permission.
+  const response = await postInAppOnly(clientKey, baseUrl, installationId, anon,
+    subscribed ? { enablementStatus: undefined } : {});
 
   if (response.code === 403) {
     // The one auth failure on this surface that is not the opaque 404, and the
@@ -458,7 +493,7 @@ async function runRegisterDevice(): Promise<boolean> {
     await set(KEYS.deviceSecret, response.body.deviceSecret);
     return true;
   }
-  const subscribed = await get<string>(KEYS.endpoint);
+  if (await get<string>(KEYS.deviceSecret)) return true;
   return renewInstallation(
     clientKey,
     baseUrl,
@@ -520,10 +555,18 @@ async function currentSubscription(): Promise<PushSubscription | null> {
   if (!isSupported()) return null;
   try {
     const registration = await activeRegistration();
-    return await registration.pushManager.getSubscription();
+    return await readSubscription(registration);
   } catch {
     return null;
   }
+}
+
+function readSubscription(registration: ServiceWorkerRegistration): Promise<PushSubscription | null> {
+  return withTimeout(
+    registration.pushManager.getSubscription(),
+    BROWSER_TIMEOUT_MS,
+    'the browser did not answer',
+  );
 }
 
 /**
@@ -533,42 +576,28 @@ async function currentSubscription(): Promise<PushSubscription | null> {
  * pushes and in-app messages.
  */
 export function rebind(): Promise<void> {
-  rebindPromise ??= runRebind().finally(() => {
-    rebindPromise = null;
+  return inTurn(async () => {
+    // Never registered: nothing is bound to anyone yet.
+    if (!(await get<string>(KEYS.installationId))) await remove(KEYS.rebindPending);
+    // One turn covers every logout made before it.
+    if (await get<string>(KEYS.rebindPending)) await registerAgain();
   });
-  return rebindPromise;
 }
 
-let rebindPromise: Promise<void> | null = null;
-
-async function runRebind(): Promise<void> {
-  const [clientKey, baseUrl, installationId, deviceSecret, endpoint, keyVersion] =
-    await Promise.all([
-      get<string>(KEYS.clientKey),
-      get<string>(KEYS.baseUrl),
-      get<string>(KEYS.installationId),
-      get<string>(KEYS.deviceSecret),
-      get<string>(KEYS.endpoint),
-      get<number>(KEYS.vapidKeyVersion),
-    ]);
-  // Never registered: nothing is bound to anyone yet.
-  if (!installationId) await remove(KEYS.rebindPending);
-  // No secret: registerDevice() still has to run, and binds the current anonymous id itself.
-  if (!clientKey || !baseUrl || !installationId || !deviceSecret) return;
-
-  const anon = await anonymousId();
+/** Under the current anonymous id, and with a new secret when this browser has none. */
+async function registerAgain(): Promise<void> {
+  const [endpoint, keyVersion] = await Promise.all([
+    get<string>(KEYS.endpoint),
+    get<number>(KEYS.vapidKeyVersion),
+  ]);
   // A push-subscribed browser re-sends its real subscription: the in-app-only
   // body reports NOT_DETERMINED, which would mark a granted device unreachable.
   const subscription = endpoint ? await currentSubscription() : null;
   if (subscription && keyVersion != null) {
     await sendSubscription(subscription, keyVersion);
-    if (!(await get<string>(KEYS.rebindPending))) return;
+    if (!(await get<string>(KEYS.rebindPending)) && (await get<string>(KEYS.deviceSecret))) return;
   }
-  // Subscribed, but this page has no worker to read it from, or the organization switched web push
-  // off since: move the browser and say nothing about its permission.
-  const response = await postInAppOnly(clientKey, baseUrl, installationId, anon,
-    endpoint ? { enablementStatus: undefined } : {});
-  if (response.result === RESULT.success) await confirmRebind(anon);
+  await registerWithoutPush();
 }
 
 /**

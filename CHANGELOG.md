@@ -79,8 +79,12 @@ Breaking changes to the public surface wait for a major release, and are listed 
   none.
 - **Two open tabs could send the same event twice.** Tabs now take turns delivering the queue,
   and a request that gets no answer in 30 seconds is given up and tried again.
-- **An `optOut()` during the first registration was lost.** It answered `false` and the browser stayed
-  subscribed. It now waits for the registration and then takes effect.
+- **A logout or an opt-out could be undone by a request still on its way.** A push registration for the
+  last person could land after the logout, and an `optOut()` made while the browser was being subscribed
+  answered `false` and left it subscribed. The SDK now sends these one after the other, across tabs too,
+  so the last call counts. A call may therefore wait for the ones before it, each with a time limit.
+- **A browser with push that lost its device secret stayed on the last person after a logout,** and
+  could not opt out. Both now register it again first.
 - **`screen()` skipped two checks `track()` makes.** Before `init()` it went ahead of the install
   event, which was then never sent; after a refused `init()` it stored events that could not be
   delivered.

@@ -80,6 +80,7 @@ beforeEach(async () => {
   await store.set(store.KEYS.installationId, null);
   await store.set(store.KEYS.deviceSecret, null);
   await store.set(store.KEYS.subscriptionStatus, null);
+  await store.set(store.KEYS.endpoint, null);
 });
 
 describe('register', () => {
@@ -270,6 +271,7 @@ describe('rebind', () => {
     await store.set(store.KEYS.deviceSecret, 'ds-1');
     await store.set(store.KEYS.endpoint, endpoint);
     await store.set(store.KEYS.vapidKeyVersion, 1);
+    await store.rotateAnonymousId(); // a logout is what asks for a rebind
   }
 
   function registerBody(calls: Array<{ url: string; options?: RequestInit }>) {

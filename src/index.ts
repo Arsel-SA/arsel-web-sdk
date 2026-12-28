@@ -474,6 +474,7 @@ export async function optOut(): Promise<boolean> {
  * error: the contact and its events exist either way.
  */
 export async function promptForPush(): Promise<boolean> {
+  const asked = push.optOutsSoFar();
   await ready;
   if (!started()) return false;
   if (!push.isSupported()) return false;
@@ -489,7 +490,7 @@ export async function promptForPush(): Promise<boolean> {
     log(`notification permission: ${permission}`);
     return false;
   }
-  return push.subscribe();
+  return push.subscribe(asked);
 }
 
 /**

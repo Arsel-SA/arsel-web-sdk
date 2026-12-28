@@ -73,8 +73,8 @@ async function record(path: string, code: number): Promise<void> {
   }
 }
 
-/** A request without an answer is given up after this. The event queue waits for one, in every tab. */
-const POST_TIMEOUT_MS = 30_000;
+/** A request without an answer is given up after this. The queues wait for one, in every tab. */
+const ANSWER_TIMEOUT_MS = 30_000;
 
 export async function post<T = unknown>(
   baseUrl: string,
@@ -84,7 +84,7 @@ export async function post<T = unknown>(
   authenticated = false,
 ): Promise<Response<T>> {
   const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), POST_TIMEOUT_MS);
+  const timer = setTimeout(() => timeout.abort(), ANSWER_TIMEOUT_MS);
   try {
     const response = await fetch(baseUrl + path, {
       method: 'POST',
@@ -169,18 +169,22 @@ export async function getJson<T>(
   authenticated = false,
   init: RequestInit = {},
 ): Promise<Response<T>> {
-  let response: globalThis.Response;
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), ANSWER_TIMEOUT_MS);
   try {
-    response = await fetch(baseUrl + path, {
+    const response = await fetch(baseUrl + path, {
       ...init,
       credentials: 'omit',
       headers: { ...SDK_HEADER, ...headers },
+      signal: timeout.signal,
     });
+    // A 304 carries no body at all, and a non-JSON error page is not worth
+    // throwing over — the status is what the caller branches on.
+    return await settled<T>(path, response, authenticated);
   } catch {
     await record(path, CODE_NO_RESPONSE);
     return noResponse();
+  } finally {
+    clearTimeout(timer);
   }
-  // A 304 carries no body at all, and a non-JSON error page is not worth
-  // throwing over — the status is what the caller branches on.
-  return settled<T>(path, response, authenticated);
 }
