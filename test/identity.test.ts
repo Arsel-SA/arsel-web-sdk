@@ -348,6 +348,71 @@ describe('a browser without its device secret', () => {
   });
 });
 
+describe('calls made without waiting for each other', () => {
+  const sent = async () => {
+    const rows = await store.allEvents(store.QUEUE.events);
+    return rows.map((r) => JSON.parse(r.body) as Body);
+  };
+  const of = async (event: string) => (await sent()).find((e) => e.event === event)!;
+
+  async function signedIn(): Promise<Sdk> {
+    const sdk = await page();
+    respond = offline;
+    await sdk.identify({ externalId: 'A', email: 'a@example.com' });
+    return sdk;
+  }
+
+  it('identify(B), then track() and screen(): both are B\'s', async () => {
+    const sdk = await signedIn();
+    const anonymousOfA = await sdk.getAnonymousId();
+
+    void sdk.track('before');
+    void sdk.identify({ externalId: 'B' });
+    void sdk.track('paid');
+    await sdk.screen('home');
+
+    expect(await of('before')).toMatchObject({ external_id: 'A', anonymous_id: anonymousOfA });
+    for (const name of ['paid', 'arsel.screen_view']) {
+      const event = await of(name);
+      expect(event.external_id).toBe('B');
+      expect(event).not.toHaveProperty('email');
+      expect(event.anonymous_id).not.toBe(anonymousOfA);
+    }
+    expect((await sent()).map((e) => e.event).slice(-4)).toEqual([
+      'before', 'arsel.identify', 'paid', 'arsel.screen_view',
+    ]);
+  });
+
+  it('reset(), then track(): the event is nobody\'s', async () => {
+    const sdk = await signedIn();
+    const anonymousOfA = await sdk.getAnonymousId();
+
+    void sdk.reset();
+    const anonymous = await sdk.getAnonymousId();
+    await sdk.track('browsed');
+
+    expect(anonymous).not.toBe(anonymousOfA);
+    expect(await of('browsed')).toMatchObject({ anonymous_id: anonymous });
+    expect(await of('browsed')).not.toHaveProperty('external_id');
+  });
+
+  it('reset(), then identify(B): stays B', async () => {
+    const sdk = await signedIn();
+    void sdk.reset();
+    await sdk.identify({ externalId: 'B' });
+    await sdk.track('paid');
+    expect(await of('paid')).toMatchObject({ external_id: 'B' });
+  });
+
+  it('do not wait for a logout that is still on the network', async () => {
+    const sdk = await signedIn();
+    respond = () => new Promise(() => {});
+    void sdk.reset();
+    await sdk.track('browsed');
+    expect(await of('browsed')).toBeDefined();
+  });
+});
+
 describe('screen()', () => {
   it('collects nothing after a refused init(), as track()', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});

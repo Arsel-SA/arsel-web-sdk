@@ -48,6 +48,17 @@ let ready: Promise<void> | null = null;
 let debug = false;
 let configError: string | null = null;
 
+/**
+ * What a call changes or records here, one call after the other: `identify()` then `track()`, neither
+ * awaited, must record the event for the new person. Never wait for the network inside.
+ */
+let previousCall: Promise<unknown> = Promise.resolve();
+function inOrder<T>(run: () => Promise<T>): Promise<T> {
+  const call = previousCall.then(run);
+  previousCall = call.catch(() => {});
+  return call;
+}
+
 function log(message: string): void {
   if (debug) console.info(`[arsel] ${message}`);
 }
@@ -286,10 +297,12 @@ export async function track(
   }
   await ready;
   if (!started()) return;
-  await enqueue(trimmed, properties);
-  // Post-init only. Replaying the pre-init buffer must not fire a burst of
-  // in-app triggers at start-up; APP_OPEN already covers that moment.
-  inapp.observe('CUSTOM_EVENT', trimmed, properties);
+  await inOrder(async () => {
+    await enqueue(trimmed, properties);
+    // Post-init only. Replaying the pre-init buffer must not fire a burst of
+    // in-app triggers at start-up; APP_OPEN already covers that moment.
+    inapp.observe('CUSTOM_EVENT', trimmed, properties);
+  });
 }
 
 /**
@@ -315,8 +328,10 @@ export async function screen(
   }
   await ready;
   if (!started()) return;
-  await enqueue(SCREEN_EVENT, { ...properties, screen_name: trimmed });
-  inapp.observe('SCREEN_VIEW', trimmed, properties);
+  await inOrder(async () => {
+    await enqueue(SCREEN_EVENT, { ...properties, screen_name: trimmed });
+    inapp.observe('SCREEN_VIEW', trimmed, properties);
+  });
 }
 
 /**
@@ -361,21 +376,23 @@ export async function identify(identity: ArselIdentity): Promise<void> {
     log('identify() needs at least one of externalId, email or phoneNumber');
     return;
   }
-  // Somebody else logs in without a logout in between: the same as a logout first. Carrying on would
-  // send the previous person's email with the new ID and leave this browser on their contact.
-  const previous = await get<string>(KEYS.externalId);
-  if (externalId && previous && previous !== externalId) {
-    await forgetPerson();
-    void push.rebind().catch(() => {});
-  }
-  if (externalId) await set(KEYS.externalId, externalId);
-  if (email) await set(KEYS.email, email);
-  if (phoneNumber) await set(KEYS.phoneNumber, phoneNumber);
+  await inOrder(async () => {
+    // Somebody else logs in without a logout in between: the same as a logout first. Carrying on would
+    // send the previous person's email with the new ID and leave this browser on their contact.
+    const previous = await get<string>(KEYS.externalId);
+    if (externalId && previous && previous !== externalId) {
+      await forgetPerson();
+      void push.rebind().catch(() => {});
+    }
+    if (externalId) await set(KEYS.externalId, externalId);
+    if (email) await set(KEYS.email, email);
+    if (phoneNumber) await set(KEYS.phoneNumber, phoneNumber);
 
-  // Sent immediately rather than waiting for the next track(): the merge is
-  // what the caller asked for, and deferring it leaves the two contacts split
-  // until something unrelated happens to fire.
-  await enqueue(EVENT_IDENTIFY, {});
+    // Sent immediately rather than waiting for the next track(): the merge is
+    // what the caller asked for, and deferring it leaves the two contacts split
+    // until something unrelated happens to fire.
+    await enqueue(EVENT_IDENTIFY, {});
+  });
   // The cached bundle was resolved for whoever this browser was a moment ago.
   await inapp.invalidateAudience();
 }
@@ -393,7 +410,7 @@ export async function identify(identity: ArselIdentity): Promise<void> {
 export async function reset(): Promise<void> {
   await ready;
   if (!started()) return;
-  await forgetPerson();
+  await inOrder(forgetPerson);
   // Before the audience refetch, so it is fetched for the new anonymous contact.
   await push.rebind().catch(() => {});
   await inapp.invalidateAudience();
@@ -478,7 +495,7 @@ export async function closeChat(): Promise<void> {
 /** The identity events carry before login. Rotated by {@link reset}. */
 export async function getAnonymousId(): Promise<string> {
   await ready;
-  return anonymousId();
+  return inOrder(anonymousId);
 }
 
 /** A snapshot safe to paste into a support ticket — no secrets in it. */

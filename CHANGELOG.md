@@ -71,7 +71,8 @@ Breaking changes to the public surface wait for a major release, and are listed 
   network is back, and in-app messages and the chat wait until the server has moved the browser.
 - **`identify()` as somebody else kept the previous person's details.** Without a `reset()` in
   between, their email and phone number were sent with the new `externalId` and the browser stayed on
-  their contact. A different `externalId` now resets first.
+  their contact. A different `externalId` now resets first. Calls apply in the order they are made, so
+  `identify()` or `reset()` followed by `track()` needs no `await` in between.
 - **A browser whose first registration answer was lost never got in-app messages or chat.** The
   server issues the device secret once. The browser now registers as a new installation when it has
   none.
