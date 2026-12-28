@@ -165,6 +165,7 @@ describe('optOut()', () => {
 it('a tab that stays open finishes what another one closed on, when it is looked at', async () => {
   const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
   vi.stubGlobal('document', document);
+  vi.stubGlobal('window', new EventTarget());
   const { ready } = await page();
   await ready;
   await vi.waitFor(async () => expect(await store.countEvents(store.QUEUE.events)).toBe(0));

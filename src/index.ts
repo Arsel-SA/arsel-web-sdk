@@ -456,8 +456,6 @@ async function clearMessages(): Promise<void> {
 /** Another tab logged out or signed somebody else in. */
 async function personChangedElsewhere(): Promise<void> {
   await clearMessages();
-  // The tab it happened in may be closed already.
-  finishWhatIsLeft();
   // A hidden tab asks when it is looked at.
   if (typeof document !== 'undefined' && document.visibilityState === 'visible') await inapp.refresh();
 }
