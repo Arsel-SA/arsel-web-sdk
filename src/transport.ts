@@ -74,7 +74,7 @@ async function record(path: string, code: number): Promise<void> {
 }
 
 /** A request without an answer is given up after this. The queues wait for one, in every tab. */
-const ANSWER_TIMEOUT_MS = 30_000;
+export const ANSWER_TIMEOUT_MS = 30_000;
 
 export async function post<T = unknown>(
   baseUrl: string,

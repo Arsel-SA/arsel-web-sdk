@@ -7,10 +7,12 @@ import {
   externalId as storedExternalId,
   get,
   removeEvent,
+  update,
 } from './store';
 import type { PendingEvent } from './store';
 import { backoffMs } from './retry';
-import { RESULT, post } from './transport';
+import { withLock } from './lock';
+import { ANSWER_TIMEOUT_MS, RESULT, post } from './transport';
 import type { EventProperties } from './types';
 
 export const EVENTS_PATH = '/v1/events/send';
@@ -169,7 +171,10 @@ function scheduleRetry(retryAfterMs: number | null): void {
   attempt += 1;
   const waitMs = backoffMs(attempt, retryAfterMs);
   retryNotBeforeMs = Date.now() + waitMs;
+  flushIn(waitMs);
+}
 
+function flushIn(waitMs: number): void {
   if (retryTimer !== null) clearTimeout(retryTimer);
   retryTimer = setTimeout(() => {
     retryTimer = null;
@@ -186,16 +191,40 @@ function scheduleRetry(retryAfterMs: number | null): void {
  */
 export function flush(): Promise<void> {
   if (inFlight) return inFlight;
-  inFlight = oneTabAtATime(drain).finally(() => {
+  inFlight = withLock('arsel_events', drain).finally(() => {
     inFlight = null;
   });
   return inFlight;
 }
 
-/** The queue is shared by every tab. Without the lock two tabs read the same rows and both send them. */
-async function oneTabAtATime(run: () => Promise<void>): Promise<void> {
-  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-  await (locks ? locks.request('arsel_events', run) : run());
+interface Sender {
+  id: string;
+  untilMs: number;
+  /** Held the lock. Whoever is granted it next knows that this one is gone. */
+  locked: boolean;
+}
+
+const me = crypto.randomUUID();
+/** One request, and time to write down that it arrived. */
+const CLAIM_MS = ANSWER_TIMEOUT_MS + 5_000;
+
+/**
+ * The queue is shared by every tab, and two that read the same rows would both send them. The lock
+ * alone does not prevent it, since the wait for one has a limit. So a page also writes down that it is
+ * sending, before it reads the rows and again before each request.
+ *
+ * 0 when this page may send, otherwise for how long another one may still be at it.
+ */
+async function claim(locked: boolean): Promise<number> {
+  const now = Date.now();
+  let waitMs = 0;
+  await update<Sender>(KEYS.eventSender, (sender) => {
+    const left = sender && sender.id !== me && !(locked && sender.locked) ? sender.untilMs - now : 0;
+    // More than a whole claim: the clock was set back.
+    waitMs = left > 0 && left <= CLAIM_MS ? left : 0;
+    return waitMs ? sender : { id: me, untilMs: now + CLAIM_MS, locked };
+  });
+  return waitMs;
 }
 
 /**
@@ -228,7 +257,7 @@ function reportPermanentDrop(
   );
 }
 
-async function drain(): Promise<void> {
+async function drain(locked: boolean): Promise<void> {
   // Every trigger routes through here, so one gate covers track(), `online`,
   // visibilitychange and the retry timer alike.
   if (Date.now() < retryNotBeforeMs) return;
@@ -239,13 +268,25 @@ async function drain(): Promise<void> {
   ]);
   if (!clientKey || !baseUrl) return;
 
+  try {
+    await deliver(clientKey, baseUrl, locked);
+  } finally {
+    await update<Sender>(KEYS.eventSender, (sender) => (sender?.id === me ? null : sender));
+  }
+}
+
+async function deliver(clientKey: string, baseUrl: string, locked: boolean): Promise<void> {
   // Re-reads until the queue is empty: anything enqueued while we were on the
   // network would otherwise sit there until the next unrelated trigger.
   for (;;) {
+    const waitMs = await claim(locked);
+    if (waitMs) return flushIn(waitMs);
     const pending = await allEvents(QUEUE.events);
     if (pending.length === 0) return;
 
     for (let i = 0; i < pending.length; i += MAX_BATCH) {
+      // Another page took over while this one was frozen: what was read is no longer what is left.
+      if (i > 0 && (await claim(locked))) break;
       const batch = pending.slice(i, i + MAX_BATCH);
       const items = batch.map(
         (event) => JSON.parse(event.body) as Record<string, unknown>,

@@ -91,6 +91,39 @@ export function remove(key: string): Promise<unknown> {
   return tx(KV_STORE, 'readwrite', (s) => s.delete(key));
 }
 
+/** Read and write in one transaction, so no other tab gets in between. `null` removes it. */
+export function update<T>(key: string, change: (stored: T | null) => T | null): Promise<T | null> {
+  let next: T | null = null;
+  return tx(KV_STORE, 'readwrite', (s) => {
+    const stored = s.get(key);
+    stored.addEventListener('success', () => {
+      next = change((stored.result as T | undefined) ?? null);
+      if (next === null) s.delete(key);
+      else s.put(next, key);
+    });
+    return stored;
+  }).then(() => next);
+}
+
+/** The server's secret for `installationId`, unless this browser became another installation meanwhile. */
+export function setSecret(installationId: string, deviceSecret: string): Promise<unknown> {
+  return tx(KV_STORE, 'readwrite', (s) => {
+    const current = s.get(KEYS.installationId);
+    current.addEventListener('success', () => {
+      if (current.result === installationId) s.put(deviceSecret, KEYS.deviceSecret);
+    });
+    return current;
+  });
+}
+
+/** The two halves of one identity: a reader must never see a new id with an old secret. */
+export function setInstallation(installationId: string, deviceSecret: string): Promise<unknown> {
+  return tx(KV_STORE, 'readwrite', (s) => {
+    s.put(installationId, KEYS.installationId);
+    return s.put(deviceSecret, KEYS.deviceSecret);
+  });
+}
+
 export function addEvent(
   store: QueueStore,
   body: string,
@@ -139,6 +172,10 @@ export const KEYS = {
   vapidKeyVersion: 'vapid_key_version',
   endpoint: 'endpoint',
   subscriptionStatus: 'subscription_status',
+  /** `{ id, state }` of the last `optOut()`, from before it is sent. */
+  optOut: 'opt_out',
+  /** `{ id, untilMs, locked }` — the page delivering the event queue. */
+  eventSender: 'event_sender',
   installReported: 'install_reported',
   sessionStartedAt: 'session_started_at',
   backgroundedAt: 'backgrounded_at',
@@ -195,13 +232,21 @@ export async function rotateAnonymousId(): Promise<string> {
   return minted;
 }
 
-/** The server moved this browser to `sent`. A later logout has another id waiting, which stays. */
-export async function confirmRebind(sent: string): Promise<void> {
+/**
+ * A registration for `sent` is over. When it reached the server and nobody logged out since, the logout is
+ * done. When somebody did, it may have moved the browser back to `sent`, also after the logout's own
+ * registration: true, and the logout has to be told again.
+ */
+export async function settleRebind(sent: string, reached: boolean): Promise<boolean> {
+  let overtaken = false;
   await tx(KV_STORE, 'readwrite', (s) => {
-    const waiting = s.get(KEYS.rebindPending);
-    waiting.addEventListener('success', () => {
-      if (waiting.result === sent) s.delete(KEYS.rebindPending);
+    const person = s.get(KEYS.anonymousId);
+    person.addEventListener('success', () => {
+      overtaken = person.result !== sent;
+      if (overtaken) s.put(person.result, KEYS.rebindPending);
+      else if (reached) s.delete(KEYS.rebindPending);
     });
-    return waiting;
+    return person;
   });
+  return overtaken;
 }

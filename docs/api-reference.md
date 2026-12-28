@@ -133,6 +133,9 @@ deferring it leaves the two contacts split until something unrelated happens to 
 An `externalId` other than the stored one is somebody else: the SDK does a [`reset()`](#reset) first,
 so nothing of the previous person is sent or shown under the new one.
 
+The promise resolves once the identifiers are stored and the event is queued. It does not wait for the
+server.
+
 See [Identity](identity.md) for merge and conflict rules.
 
 ```js
@@ -154,6 +157,9 @@ off the previous person's contact — without that, they would keep receiving th
 In-app messages and the chat wait until that request has succeeded. Made offline, it is sent when the
 network is back or on the next page load; events are recorded and delivered as usual meanwhile.
 
+The promise resolves once everything of the person is removed from this browser and the logout is
+stored. It does not wait for the server, so you can await it before leaving the page.
+
 **Does not unsubscribe from push** — deliberately. The backend's opt-out is durable and
 non-resurrectable, so calling it on logout would permanently kill push on a shared machine.
 "Stop sending me notifications" is a different intent — that one is [`optOut()`](#optout).
@@ -172,7 +178,9 @@ does not undo it, and re-opt-in is an explicit, separate act on the backend. Wir
 notification-preferences UI, never to logout (that's [`reset()`](#reset)).
 
 Returns `false` when this browser never completed a push registration — there is nothing to
-revoke — or the request failed.
+revoke — or the request failed. The opt-out is stored first, so one that failed, or whose page closed
+too early, is sent when the network is back or on the next page load. Accepting `promptForPush()`
+before that takes it back.
 
 ---
 

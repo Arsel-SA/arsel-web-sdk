@@ -78,11 +78,18 @@ Breaking changes to the public surface wait for a major release, and are listed 
   server issues the device secret once. The browser now registers as a new installation when it has
   none.
 - **Two open tabs could send the same event twice.** Tabs now take turns delivering the queue,
-  and a request that gets no answer in 30 seconds is given up and tried again.
+  also where the browser has no Web Locks, refuses them or never frees one, and a request that gets no
+  answer in 30 seconds is given up and tried again.
 - **A logout or an opt-out could be undone by a request still on its way.** A push registration for the
   last person could land after the logout, and an `optOut()` made while the browser was being subscribed
   answered `false` and left it subscribed. The SDK now sends these one after the other, across tabs too,
-  so the last call counts. A call may therefore wait for the ones before it, each with a time limit.
+  so the last call counts.
+- **An opt-out could be lost when it failed or the page closed.** `optOut()` is now stored first and sent
+  again when the network is back or on the next page load, unless the user accepts `promptForPush()`
+  before that.
+- **`reset()` and `identify()` waited for the server.** They now resolve once the change is stored in the
+  browser, so a site can await them before leaving the page. An event tracked right after `identify()`
+  still shows its in-app message.
 - **A browser with push that lost its device secret stayed on the last person after a logout,** and
   could not opt out. Both now register it again first.
 - **`screen()` skipped two checks `track()` makes.** Before `init()` it went ahead of the install

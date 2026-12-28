@@ -69,6 +69,10 @@ let active: string | null = null;
 let pendingTimer: ReturnType<typeof setTimeout> | null = null;
 let suppressed = false;
 let refreshPromise: Promise<void> | null = null;
+/** {@link load}, while it runs. */
+let loading: Promise<void> | null = null;
+/** A message later than this after what set it off would come out of nowhere. */
+const LATE_MS = 3_000;
 /** Goes up when the person changes; an answer asked for under an older value is thrown away. */
 let audience = 0;
 let renderer: ((message: InAppMessage) => void) | null = null;
@@ -133,18 +137,26 @@ export function pendingBeaconCount(): Promise<number> {
  * the wrong audience. Dropped rather than refreshed in place: serving a stale
  * bundle to a newly identified contact shows them another person's message.
  */
-export async function invalidateAudience(): Promise<void> {
-  await clearAudience();
-  // A fetch for the old person may still be out. Joining it would leave the new one without any.
-  await refreshPromise?.catch(() => {});
-  if (started) await refresh(true);
-}
-
-/** The local half of {@link invalidateAudience}: no network, so logout can do it first. */
 export async function clearAudience(): Promise<void> {
   audience += 1;
   bundle = null;
   await remove(KEYS.inAppBundle);
+}
+
+/** The messages of whoever is here now, once `after` is over. */
+export function load(after?: Promise<unknown>): Promise<void> {
+  const mine = (async () => {
+    await after?.catch(() => {});
+    // A fetch for the old person may still be out. Joining it would leave the new one without any.
+    await refreshPromise?.catch(() => {});
+    if (started) await refresh(true);
+  })()
+    .catch(() => {})
+    .finally(() => {
+      if (loading === mine) loading = null;
+    });
+  loading = mine;
+  return mine;
 }
 
 /** Reserved `arsel_iam_sync` push. Inert-but-ready: nothing emits it yet. */
@@ -546,6 +558,15 @@ export function observe(
   eventName: string | null,
   properties: EventProperties = {},
 ): void {
+  // Nobody waits for the new person's messages after a login, so what sets one off can come first.
+  if (loading && !bundle) {
+    const asked = audience;
+    const since = Date.now();
+    void loading.then(() => {
+      if (asked === audience && Date.now() - since < LATE_MS) observe(type, eventName, properties);
+    });
+    return;
+  }
   try {
     const message = pick(Date.now(), type, eventName, properties);
     if (!message) return;

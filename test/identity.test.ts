@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Locks } from './locks';
 
 /** Logout, a change of person, and a browser that lost its device secret, through the public functions. */
 
@@ -101,7 +102,7 @@ describe('reset()', () => {
     void sdk.Arsel;
     const inapp = await import('../src/inapp');
 
-    const cleared = inapp.invalidateAudience();
+    const cleared = inapp.clearAudience().then(() => inapp.load());
     await wait();
     release();
     await cleared;
@@ -226,7 +227,7 @@ describe('reset()', () => {
 
     await sdk.reset();
 
-    expect(await store.get(store.KEYS.rebindPending)).toBeNull();
+    await vi.waitFor(async () => expect(await store.get(store.KEYS.rebindPending)).toBeNull());
     expect(sentTo(REGISTER).at(-1)!.body).not.toHaveProperty('enablementStatus');
   });
 
@@ -247,7 +248,7 @@ describe('reset()', () => {
     release();
     await Promise.all([first, second]);
 
-    expect(await store.get(store.KEYS.rebindPending)).toBeNull();
+    await vi.waitFor(async () => expect(await store.get(store.KEYS.rebindPending)).toBeNull());
     const last = sentTo(REGISTER).at(-1)!;
     expect(last.body.anonymousId).toBe(await store.get(store.KEYS.anonymousId));
   });
@@ -464,9 +465,7 @@ describe('another tab', () => {
 
 describe('a request that never gets an answer', () => {
   it('is given up, so it does not hold the queue for every tab', async () => {
-    let tail: Promise<unknown> = Promise.resolve();
-    const request = (_name: string, run: () => Promise<unknown>) => (tail = tail.then(run, run));
-    vi.stubGlobal('navigator', { language: 'en', locks: { request } });
+    vi.stubGlobal('navigator', { language: 'en', locks: new Locks().tab() });
     await store.set(store.KEYS.clientKey, 'pub_x');
     await store.set(store.KEYS.baseUrl, BASE_URL);
     let hangs = true;
@@ -573,10 +572,7 @@ describe('screen()', () => {
 
 describe('two tabs', () => {
   it('send a queued event once', async () => {
-    // As navigator.locks: one holder at a time, across tabs.
-    let tail: Promise<unknown> = Promise.resolve();
-    const request = (_name: string, run: () => Promise<unknown>) => (tail = tail.then(run, run));
-    vi.stubGlobal('navigator', { language: 'en', locks: { request } });
+    vi.stubGlobal('navigator', { language: 'en', locks: new Locks().tab() });
     await store.set(store.KEYS.clientKey, 'pub_x');
     await store.set(store.KEYS.baseUrl, BASE_URL);
     respond = async () => {

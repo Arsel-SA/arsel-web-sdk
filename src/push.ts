@@ -1,5 +1,7 @@
-import { KEYS, anonymousId, confirmRebind, get, remove, set } from './store';
+import { withLock } from './lock';
+import { KEYS, anonymousId, get, remove, set, setInstallation, setSecret, settleRebind, update } from './store';
 import { RESULT, getJson, post } from './transport';
+import type { Result } from './transport';
 import type { WebPushConfig } from './types';
 
 /** `contact_push_subscriptions.status` for a device the backend will not send to. */
@@ -10,12 +12,12 @@ const SUBSCRIPTION_REVOKED = 'REVOKED';
  * other and in one tab at a time. Two at once, and an answer for the last person can land after the
  * logout. Each reads the person when its turn comes, so the last one sent is the last one named.
  *
- * Everything awaited in a turn has a time limit, or one of them would stop the rest. A turn must not
- * wait for another.
+ * Everything awaited in a turn has a time limit, or one of them would stop the rest, and so has the
+ * wait for the other tabs. When that runs out two tabs may send at once; {@link settled} then puts a
+ * logout right that was overtaken. A turn must not wait for another.
  */
 function inTurn<T>(run: () => Promise<T>): Promise<T> {
-  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-  const turn = lastTurn.then(() => (locks ? (locks.request('arsel_device', run) as Promise<T>) : run()));
+  const turn = lastTurn.then(() => withLock('arsel_device', run));
   lastTurn = turn.catch(() => {});
   return turn;
 }
@@ -223,14 +225,30 @@ async function trySubscribe(
  * permission prompt, and a prompt fired on page load is what gets an origin
  * permanently blocked in Chrome's abusive-notification heuristics.
  *
- * `asked`: {@link optOutsSoFar} when the user asked for it. An opt-out made since is the later word.
+ * `asked`: {@link lastOptOut} when the user asked for it. An opt-out made since, in any tab, is the
+ * later word. One from before that never reached the server is taken back.
  */
-export function subscribe(asked = optOuts): Promise<boolean> {
-  return inTurn(async () => asked === optOuts && runSubscribe());
+export async function subscribe(asked?: string | null): Promise<boolean> {
+  const before = asked === undefined ? await lastOptOut() : asked;
+  return inTurn(async () => {
+    const wish = await update<OptOut>(KEYS.optOut, (last) =>
+      last && last.id === before && last.state !== 'sent' ? { ...last, state: 'withdrawn' } : last);
+    return (wish?.id ?? null) === before && runSubscribe();
+  });
 }
 
-let optOuts = 0;
-export const optOutsSoFar = (): number => optOuts;
+interface OptOut {
+  id: string;
+  /**
+   * - `pending`: the server still has to hear of it.
+   * - `held`: nothing was registered, so there is nothing to tell it. Nothing may subscribe this
+   *   browser on its own.
+   * - `withdrawn`: the user asked for push afterwards.
+   */
+  state: 'pending' | 'held' | 'sent' | 'withdrawn';
+}
+
+export const lastOptOut = async (): Promise<string | null> => (await get<OptOut>(KEYS.optOut))?.id ?? null;
 
 async function runSubscribe(): Promise<boolean> {
   const [clientKey, baseUrl] = await Promise.all([
@@ -275,10 +293,13 @@ async function sendSubscription(
     await set(KEYS.installationId, installationId);
   }
 
+  // Before it is sent: when the answer is lost, this is what says that the server may be sending here.
+  const json = subscription.toJSON();
+  await set(KEYS.endpoint, json.endpoint ?? null);
+  const statusBefore = await get<string>(KEYS.subscriptionStatus);
+
   // Posted VERBATIM. Reshaping this object is exactly where an SDK drops the
   // `auth` secret, and every send then fails encryption with no obvious cause.
-  const json = subscription.toJSON();
-
   const response = await post<{ deviceSecret?: string; status?: string }>(
     baseUrl,
     subscriptionsPath(clientKey),
@@ -297,23 +318,27 @@ async function sendSubscription(
     },
   );
 
-  if (response.result !== RESULT.success) return false;
-  await confirmRebind(anon);
+  if (!(await settled(anon, response.result))) return false;
 
   if (response.body?.deviceSecret) {
-    await set(KEYS.deviceSecret, response.body.deviceSecret);
+    await setSecret(installationId, response.body.deviceSecret);
   } else if (!(await get<string>(KEYS.deviceSecret))) {
     await renewInstallation(clientKey, baseUrl, anon, subscription);
   }
   await set(KEYS.vapidKeyVersion, keyVersion);
-  await set(KEYS.endpoint, json.endpoint ?? null);
 
   // A durable opt-out answers 200 and leaves the row REVOKED — registering does
   // not undo one, by design. Reporting that as success is how an app ends up
   // showing "notifications on" to someone who will never receive another push.
-  const status = response.body?.status ?? null;
-  await set(KEYS.subscriptionStatus, status);
+  // An opt-out does not wait for this answer, and one made meanwhile is newer than it.
+  const status = await update<string>(KEYS.subscriptionStatus, (now) =>
+    now === SUBSCRIPTION_REVOKED && statusBefore !== SUBSCRIPTION_REVOKED ? now : (response.body?.status ?? null));
   return status !== SUBSCRIPTION_REVOKED;
+}
+
+/** The user said no. Written down before anything is waited for, so closing the page does not lose it. */
+export function noteOptOut(): Promise<unknown> {
+  return set(KEYS.optOut, { id: crypto.randomUUID(), state: 'pending' } satisfies OptOut);
 }
 
 /**
@@ -321,27 +346,50 @@ async function sendSubscription(
  * non-resurrectable — a later register for this installation will not undo it.
  * Distinct from `reset()`, which never touches push.
  */
-export function optOut(): Promise<boolean> {
-  optOuts += 1;
-  return inTurn(runOptOut);
+export async function optOut(): Promise<boolean> {
+  await noteOptOut();
+  return finishOptOut();
 }
 
-async function runOptOut(): Promise<boolean> {
-  // Subscribed, and the secret is gone: the server goes on sending until it hears this with a new one.
-  if ((await get<string>(KEYS.endpoint)) && !(await get<string>(KEYS.deviceSecret))) await registerAgain();
+/**
+ * Tells the server about an opt-out it has not heard of. True once it knows.
+ *
+ * Does not wait for what is on its way when the browser has its secret: a registration that lands later
+ * does not undo a revocation, and the page may be about to close.
+ */
+export async function finishOptOut(): Promise<boolean> {
+  const wish = await get<OptOut>(KEYS.optOut);
+  if (wish?.state !== 'pending') return wish?.state === 'sent';
+  if (!(await get<string>(KEYS.deviceSecret))) return inTurn(registerThenOptOut);
+  const sending = sendOptOut(wish.id);
+  // What is asked for next still comes after it.
+  lastTurn = Promise.all([lastTurn, sending]).catch(() => {});
+  return sending;
+}
+
+async function registerThenOptOut(): Promise<boolean> {
+  const wish = await get<OptOut>(KEYS.optOut);
+  if (wish?.state !== 'pending') return wish?.state === 'sent';
+  if (!(await get<string>(KEYS.deviceSecret))) {
+    if (!(await get<string>(KEYS.endpoint))) {
+      await settleOptOut(wish.id, 'held');
+      return false;
+    }
+    // Subscribed, and the secret is gone: the server goes on sending until it hears this with a new one.
+    await registerAgain();
+    if (!(await get<string>(KEYS.deviceSecret))) return false;
+  }
+  return sendOptOut(wish.id);
+}
+
+async function sendOptOut(id: string): Promise<boolean> {
   const [clientKey, baseUrl, installationId, deviceSecret] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
     get<string>(KEYS.installationId),
     get<string>(KEYS.deviceSecret),
   ]);
-  if (!clientKey || !baseUrl) return false;
-  if (!installationId || !deviceSecret) {
-    // Never registered — there is nothing server-side to revoke, only a later automatic
-    // subscription to hold back.
-    if (!(await get<string>(KEYS.endpoint))) await set(KEYS.subscriptionStatus, SUBSCRIPTION_REVOKED);
-    return false;
-  }
+  if (!clientKey || !baseUrl || !installationId || !deviceSecret) return false;
 
   const response = await post(
     baseUrl,
@@ -355,7 +403,13 @@ async function runOptOut(): Promise<boolean> {
   // the endpoint is what a later re-subscribe reuses. Recording the status is
   // what stops `isSubscribed()` reporting this browser as reachable.
   await set(KEYS.subscriptionStatus, SUBSCRIPTION_REVOKED);
+  await settleOptOut(id, 'sent');
   return true;
+}
+
+/** Not when the user said something else since. */
+function settleOptOut(id: string, state: OptOut['state']): Promise<unknown> {
+  return update<OptOut>(KEYS.optOut, (last) => (last?.id === id ? { id, state } : last));
 }
 
 /**
@@ -383,9 +437,9 @@ async function runReconcile(): Promise<void> {
     get<string>(KEYS.baseUrl),
   ]);
   if (!clientKey || !baseUrl) return;
-  // Opted out before there was anything to revoke. The server does not know, so nothing may subscribe
-  // this browser but the user.
-  if (!(await get<string>(KEYS.deviceSecret)) && (await get<string>(KEYS.subscriptionStatus)) === SUBSCRIPTION_REVOKED) return;
+  // The server does not know of this opt-out, so nothing may subscribe this browser but the user.
+  const optedOut = (await get<OptOut>(KEYS.optOut))?.state;
+  if (optedOut === 'pending' || optedOut === 'held') return;
 
   const { body: config } = await getJson<WebPushConfig>(
     baseUrl,
@@ -486,20 +540,26 @@ async function registerWithoutPush(): Promise<boolean> {
     );
     return false;
   }
-  if (response.result !== RESULT.success) return false;
-  await confirmRebind(anon);
+  if (!(await settled(anon, response.result))) return false;
 
   if (response.body?.deviceSecret) {
-    await set(KEYS.deviceSecret, response.body.deviceSecret);
+    await setSecret(installationId, response.body.deviceSecret);
     return true;
   }
   if (await get<string>(KEYS.deviceSecret)) return true;
-  return renewInstallation(
-    clientKey,
-    baseUrl,
-    anon,
-    subscribed ? await currentSubscription() : null,
-  );
+  const subscription = subscribed ? await currentSubscription() : null;
+  // A new installation would leave the one that gets the pushes behind, with no way to opt it out. A
+  // page that can read the subscription moves it.
+  if (subscription === undefined) return false;
+  return renewInstallation(clientKey, baseUrl, anon, subscription);
+}
+
+/** After every registration. True when it reached the server. */
+async function settled(anon: string, result: Result): Promise<boolean> {
+  const reached = result === RESULT.success;
+  // Not awaited: a turn must not wait for another.
+  if (await settleRebind(anon, reached)) void rebind().catch(() => {});
+  return reached;
 }
 
 /**
@@ -523,11 +583,9 @@ async function renewInstallation(
     keys: json.keys,
     enablementStatus: Notification.permission === 'granted' ? 'AUTHORIZED' : 'DENIED',
   });
+  await settled(anon, response.result);
   if (response.result !== RESULT.success || !response.body?.deviceSecret) return false;
-  await Promise.all([
-    set(KEYS.installationId, installationId),
-    set(KEYS.deviceSecret, response.body.deviceSecret),
-  ]);
+  await setInstallation(installationId, response.body.deviceSecret);
   return true;
 }
 
@@ -551,13 +609,14 @@ function postInAppOnly(
   });
 }
 
-async function currentSubscription(): Promise<PushSubscription | null> {
-  if (!isSupported()) return null;
+/** `undefined` when this page cannot tell: no worker, no support, or no answer. */
+async function currentSubscription(): Promise<PushSubscription | null | undefined> {
+  if (!isSupported()) return undefined;
   try {
     const registration = await activeRegistration();
     return await readSubscription(registration);
   } catch {
-    return null;
+    return undefined;
   }
 }
 

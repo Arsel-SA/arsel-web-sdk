@@ -109,6 +109,7 @@ function attachFlushTriggers(): void {
     window.addEventListener('online', () => {
       void flush().catch(() => {});
       void inapp.flushBeacons().catch(() => {});
+      void push.finishOptOut().catch(() => {});
       void push.finishRebind().catch(() => {});
       void inapp.refresh().catch(() => {});
     });
@@ -264,6 +265,7 @@ export function init(config: ArselConfig): Promise<void> {
     // every other fire-and-forget call here: nothing awaits these, so a
     // rejection would reach the page as one the host cannot intercept.
     void flush().catch(() => {});
+    void push.finishOptOut().catch(() => {});
     // A logout whose request never got through goes first. reconcile() is silent: it only
     // acts if the org rotated its keys, and permission is already granted in that case.
     void push.finishRebind().then(push.reconcile).catch(() => {});
@@ -380,13 +382,14 @@ export async function identify(identity: ArselIdentity): Promise<void> {
     log('identify() needs at least one of externalId, email or phoneNumber');
     return;
   }
+  let moved: Promise<void> | undefined;
   await inOrder(async () => {
     // Somebody else logs in without a logout in between: the same as a logout first. Carrying on would
     // send the previous person's email with the new ID and leave this browser on their contact.
     const previous = await storedExternalId();
     if (externalId && previous && previous !== externalId) {
       await forgetPerson();
-      void push.rebind().catch(() => {});
+      moved = push.rebind();
     }
     if (externalId) await set(KEYS.externalId, externalId);
     if (email) await set(KEYS.email, email);
@@ -397,8 +400,10 @@ export async function identify(identity: ArselIdentity): Promise<void> {
     // until something unrelated happens to fire.
     await enqueue(EVENT_IDENTIFY, {});
   });
-  // The cached bundle was resolved for whoever this browser was a moment ago.
-  await inapp.invalidateAudience();
+  // The cached bundle was resolved for whoever this browser was a moment ago. Not awaited: a site may
+  // wait for this call before it leaves the page.
+  await inapp.clearAudience();
+  void inapp.load(moved);
 }
 
 /**
@@ -415,9 +420,9 @@ export async function reset(): Promise<void> {
   await ready;
   if (!started()) return;
   await inOrder(forgetPerson);
-  // Before the audience refetch, so it is fetched for the new anonymous contact.
-  await push.rebind().catch(() => {});
-  await inapp.invalidateAudience();
+  // The logout is stored, and finished by the next page when this one closes first. The messages after
+  // it, so they are those of the new anonymous contact.
+  void inapp.load(push.rebind());
   log('identity reset');
 }
 
@@ -455,12 +460,17 @@ async function personChangedElsewhere(): Promise<void> {
  * explicit, separate act on the backend.
  *
  * Returns false when this browser never completed a push registration (there
- * is nothing to revoke) or the request failed.
+ * is nothing to revoke) or the request failed. A failed one is sent again when
+ * the network is back or on the next page load, unless {@link promptForPush}
+ * is accepted first.
  */
 export async function optOut(): Promise<boolean> {
+  if (!started()) return false;
+  // Before init() is waited for: the page may close first.
+  await push.noteOptOut();
   await ready;
   if (!started()) return false;
-  const revoked = await push.optOut();
+  const revoked = await push.finishOptOut();
   log(revoked ? 'push opt-out recorded' : 'push opt-out not sent — no registration to revoke');
   return revoked;
 }
@@ -474,7 +484,7 @@ export async function optOut(): Promise<boolean> {
  * error: the contact and its events exist either way.
  */
 export async function promptForPush(): Promise<boolean> {
-  const asked = push.optOutsSoFar();
+  const asked = await push.lastOptOut();
   await ready;
   if (!started()) return false;
   if (!push.isSupported()) return false;
