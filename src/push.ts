@@ -270,10 +270,10 @@ async function sendSubscription(
   if (response.result !== RESULT.success) return false;
   await confirmRebind(anon);
 
-  // Issued exactly once, on the call that mints it. Losing it strands this
-  // browser without a way to authenticate anything ever again.
   if (response.body?.deviceSecret) {
     await set(KEYS.deviceSecret, response.body.deviceSecret);
+  } else if (!(await get<string>(KEYS.deviceSecret))) {
+    await renewInstallation(clientKey, baseUrl, anon, subscription);
   }
   await set(KEYS.vapidKeyVersion, keyVersion);
   await set(KEYS.endpoint, json.endpoint ?? null);
@@ -445,10 +445,45 @@ async function runRegisterDevice(): Promise<boolean> {
   if (response.result !== RESULT.success) return false;
   await confirmRebind(anon);
 
-  // Issued exactly once, on the call that mints it.
   if (response.body?.deviceSecret) {
     await set(KEYS.deviceSecret, response.body.deviceSecret);
+    return true;
   }
+  const subscribed = await get<string>(KEYS.endpoint);
+  return renewInstallation(
+    clientKey,
+    baseUrl,
+    anon,
+    subscribed ? await currentSubscription() : null,
+  );
+}
+
+/**
+ * The server issues the secret once, on the call that creates the installation. When that answer was
+ * lost, only a new installation gets another one.
+ *
+ * Called after the old installation registered under the same `anon`, never instead of it:
+ * the server puts a new installation on the contact that already holds its push endpoint, so without
+ * that step a logged-out browser would return to the previous person.
+ */
+async function renewInstallation(
+  clientKey: string,
+  baseUrl: string,
+  anon: string,
+  subscription: PushSubscription | null,
+): Promise<boolean> {
+  const installationId = crypto.randomUUID();
+  const json = subscription?.toJSON();
+  const response = await postInAppOnly(clientKey, baseUrl, installationId, anon, json && {
+    endpoint: json.endpoint,
+    keys: json.keys,
+    enablementStatus: Notification.permission === 'granted' ? 'AUTHORIZED' : 'DENIED',
+  });
+  if (response.result !== RESULT.success || !response.body?.deviceSecret) return false;
+  await Promise.all([
+    set(KEYS.installationId, installationId),
+    set(KEYS.deviceSecret, response.body.deviceSecret),
+  ]);
   return true;
 }
 

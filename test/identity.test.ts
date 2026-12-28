@@ -280,3 +280,70 @@ describe('identify() as somebody else', () => {
     expect(await store.get(store.KEYS.anonymousId)).toBe(anonymous);
   });
 });
+
+describe('a browser without its device secret', () => {
+  /** As the backend: a secret only for an installation it has not seen. */
+  function server(known: string[]) {
+    respond = (path, body) => {
+      if (!path.endsWith(REGISTER)) return json(200);
+      const id = String(body.installationId);
+      if (known.includes(id)) return json(200, { status: 'ACTIVE' });
+      known.push(id);
+      return json(200, { status: 'ACTIVE', deviceSecret: `secret-of-${id}` });
+    };
+  }
+
+  it('comes back as a new installation, after the old one moved to the same person', async () => {
+    await store.remove(store.KEYS.deviceSecret);
+    server(['inst']);
+    const push = await import('../src/push');
+    await store.set(store.KEYS.clientKey, 'pub_x');
+    await store.set(store.KEYS.baseUrl, BASE_URL);
+
+    expect(await push.registerDevice()).toBe(true);
+
+    const [old, renewed] = sentTo(REGISTER);
+    expect(sentTo(REGISTER)).toHaveLength(2);
+    expect(old!.body.installationId).toBe('inst');
+    expect(renewed!.body.anonymousId).toBe(old!.body.anonymousId);
+    const id = await store.get(store.KEYS.installationId);
+    expect(id).toBe(renewed!.body.installationId);
+    expect(await store.get(store.KEYS.deviceSecret)).toBe(`secret-of-${String(id)}`);
+  });
+
+  it('takes its push subscription along', async () => {
+    await store.remove(store.KEYS.deviceSecret);
+    server(['inst']);
+    const subscription = {
+      toJSON: () => ({ endpoint: 'https://push.test/1', keys: { p256dh: 'p', auth: 'a' } }),
+    };
+    vi.stubGlobal('navigator', {
+      language: 'en',
+      serviceWorker: {
+        register: async () => ({
+          active: {},
+          pushManager: { subscribe: async () => subscription, getSubscription: async () => subscription },
+        }),
+      },
+    });
+    vi.stubGlobal('PushManager', class {});
+    vi.stubGlobal('Notification', { permission: 'granted' });
+    respond = ((inner) => (path: string, body: Body, method: string) =>
+      path.endsWith('/push/web/config')
+        ? json(200, { vapidPublicKey: 'AQIDBA', keyVersion: 1 })
+        : inner(path, body, method))(respond);
+    const push = await import('../src/push');
+    await store.set(store.KEYS.clientKey, 'pub_x');
+    await store.set(store.KEYS.baseUrl, BASE_URL);
+    await push.register('/sw.js');
+
+    expect(await push.subscribe()).toBe(true);
+
+    expect(sentTo(REGISTER).at(-1)!.body).toMatchObject({
+      endpoint: 'https://push.test/1',
+      enablementStatus: 'AUTHORIZED',
+      installationId: await store.get(store.KEYS.installationId),
+    });
+    expect(await store.get(store.KEYS.deviceSecret)).not.toBeNull();
+  });
+});
