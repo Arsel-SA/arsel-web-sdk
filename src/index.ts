@@ -24,7 +24,6 @@ import {
   externalId as storedExternalId,
   get,
   given,
-  remove,
   rotateAnonymousId,
   set,
 } from './store';
