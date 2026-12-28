@@ -93,6 +93,12 @@ function buffer(name: string, properties: EventProperties): void {
   }
 }
 
+/** An opt-out and a logout the server has not heard of. */
+function finishWhatIsLeft(): void {
+  void push.finishOptOut().catch(() => {});
+  void push.finishRebind().catch(() => {});
+}
+
 function attachFlushTriggers(): void {
   // The service worker relays the reserved arsel_iam_sync push. Inert today —
   // nothing on the backend emits it — but wired so the day it does, an open tab
@@ -109,8 +115,7 @@ function attachFlushTriggers(): void {
     window.addEventListener('online', () => {
       void flush().catch(() => {});
       void inapp.flushBeacons().catch(() => {});
-      void push.finishOptOut().catch(() => {});
-      void push.finishRebind().catch(() => {});
+      finishWhatIsLeft();
       void inapp.refresh().catch(() => {});
     });
     // visibilitychange does not fire on a real close, and unload is unreliable
@@ -124,6 +129,8 @@ function attachFlushTriggers(): void {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         void flush().catch(() => {});
+        // What a tab that was closed since had no time to send.
+        finishWhatIsLeft();
         // Refresh is driven by visibility and the bundle's own TTL — never a
         // timer. The endpoint is throttled per org but not per device.
         void inapp.refresh().catch(() => {});
@@ -389,7 +396,7 @@ export async function identify(identity: ArselIdentity): Promise<void> {
     const previous = await storedExternalId();
     if (externalId && previous && previous !== externalId) {
       await forgetPerson();
-      moved = push.rebind();
+      moved = push.rebind().catch(() => {});
     }
     if (externalId) await set(KEYS.externalId, externalId);
     if (email) await set(KEYS.email, email);
@@ -449,6 +456,8 @@ async function clearMessages(): Promise<void> {
 /** Another tab logged out or signed somebody else in. */
 async function personChangedElsewhere(): Promise<void> {
   await clearMessages();
+  // The tab it happened in may be closed already.
+  finishWhatIsLeft();
   // A hidden tab asks when it is looked at.
   if (typeof document !== 'undefined' && document.visibilityState === 'visible') await inapp.refresh();
 }

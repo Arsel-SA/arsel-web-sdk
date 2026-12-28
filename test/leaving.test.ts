@@ -162,6 +162,28 @@ describe('optOut()', () => {
   });
 });
 
+it('a tab that stays open finishes what another one closed on, when it is looked at', async () => {
+  const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+  vi.stubGlobal('document', document);
+  const { ready } = await page();
+  await ready;
+  await vi.waitFor(async () => expect(await store.countEvents(store.QUEUE.events)).toBe(0));
+  const { noteOptOut } = await import('../src/push');
+  await noteOptOut();
+  await store.rotateAnonymousId();
+
+  document.dispatchEvent(new Event('visibilitychange'));
+
+  await vi.waitFor(() => expect(sentTo('/unsubscribe')).toHaveLength(1));
+  await vi.waitFor(async () => expect(await store.get(store.KEYS.rebindPending)).toBeNull());
+});
+
+it('loads in a browser without crypto.randomUUID', async () => {
+  vi.stubGlobal('crypto', {});
+  vi.resetModules();
+  await expect(import('../src/index')).resolves.toBeDefined();
+});
+
 describe('returns before the server answers', () => {
   it.each([
     ['reset()', (sdk: typeof import('../src/index')) => sdk.reset()],

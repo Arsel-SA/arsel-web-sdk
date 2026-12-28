@@ -204,7 +204,8 @@ interface Sender {
   locked: boolean;
 }
 
-const me = crypto.randomUUID();
+/** Set on first use: loading the SDK must not fail where there is no `randomUUID`. */
+let me = '';
 /** One request, and time to write down that it arrived. */
 const CLAIM_MS = ANSWER_TIMEOUT_MS + 5_000;
 
@@ -216,6 +217,7 @@ const CLAIM_MS = ANSWER_TIMEOUT_MS + 5_000;
  * 0 when this page may send, otherwise for how long another one may still be at it.
  */
 async function claim(locked: boolean): Promise<number> {
+  me ||= crypto.randomUUID();
   const now = Date.now();
   let waitMs = 0;
   await update<Sender>(KEYS.eventSender, (sender) => {
