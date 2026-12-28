@@ -20,7 +20,9 @@ import {
   QUEUE,
   anonymousId,
   countEvents,
+  externalId as storedExternalId,
   get,
+  given,
   remove,
   rotateAnonymousId,
   set,
@@ -359,7 +361,7 @@ export async function identify(identity: ArselIdentity): Promise<void> {
   await ready;
   if (!started()) return;
   let { email, phoneNumber } = identity ?? {};
-  const externalId = identity?.externalId;
+  const externalId = given(identity?.externalId);
 
   // Rejected here rather than stored: one malformed phone number would ride
   // every subsequent event, 400 each one, and silently drop them all.
@@ -381,7 +383,7 @@ export async function identify(identity: ArselIdentity): Promise<void> {
   await inOrder(async () => {
     // Somebody else logs in without a logout in between: the same as a logout first. Carrying on would
     // send the previous person's email with the new ID and leave this browser on their contact.
-    const previous = await get<string>(KEYS.externalId);
+    const previous = await storedExternalId();
     if (externalId && previous && previous !== externalId) {
       await forgetPerson();
       void push.rebind().catch(() => {});
@@ -530,7 +532,7 @@ export async function diagnostics(): Promise<ArselDiagnostics> {
     lastResponseAtMs,
   ] = await Promise.all([
     get<string>(KEYS.anonymousId),
-    get<string>(KEYS.externalId),
+    storedExternalId(),
     get<string>(KEYS.email),
     get<string>(KEYS.phoneNumber),
     get<string>(KEYS.installationId),

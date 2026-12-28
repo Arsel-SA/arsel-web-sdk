@@ -4,6 +4,7 @@ import {
   addEvent,
   allEvents,
   anonymousId,
+  externalId as storedExternalId,
   get,
   removeEvent,
 } from './store';
@@ -99,7 +100,7 @@ async function buildBody(
 ): Promise<string> {
   const [anon, externalId, email, phoneNumber] = await Promise.all([
     anonymousId(),
-    get<string>(KEYS.externalId),
+    storedExternalId(),
     get<string>(KEYS.email),
     get<string>(KEYS.phoneNumber),
   ]);

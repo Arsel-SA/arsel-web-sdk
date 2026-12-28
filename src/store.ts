@@ -178,6 +178,13 @@ export async function anonymousId(): Promise<string> {
   return minted;
 }
 
+/** Who identify() named. A released version could store a blank one, which is nobody. */
+export async function externalId(): Promise<string | undefined> {
+  return given((await get<string>(KEYS.externalId)) ?? undefined);
+}
+
+export const given = (value?: string): string | undefined => (value?.trim() ? value : undefined);
+
 /** Logout. One transaction, so there is never a new identity the server still has to hear of and no note of it. */
 export async function rotateAnonymousId(): Promise<string> {
   const minted = crypto.randomUUID();

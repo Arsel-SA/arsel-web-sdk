@@ -503,19 +503,53 @@ describe('optOut()', () => {
     await store.remove(store.KEYS.deviceSecret);
     await store.set(store.KEYS.clientKey, 'pub_x');
     await store.set(store.KEYS.baseUrl, BASE_URL);
+    let answer = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
     respond = async (path) => {
-      await wait(30);
-      return json(200, path.endsWith(REGISTER) ? { deviceSecret: 's', status: 'ACTIVE' } : {});
+      if (!path.endsWith(REGISTER)) return json(200);
+      await held;
+      return json(200, { deviceSecret: 's', status: 'ACTIVE' });
     };
     const push = await import('../src/push');
 
     const registering = push.registerDevice();
     await vi.waitFor(() => expect(sentTo(REGISTER)).toHaveLength(1));
-    const revoked = await push.optOut();
-    await registering;
+    const optingOut = push.optOut();
+    // Long enough for an optOut() that does not wait to find no secret and give up.
+    await wait();
+    answer();
 
-    expect(revoked).toBe(true);
+    expect(await optingOut).toBe(true);
+    await registering;
     expect(sentTo('/unsubscribe')).toHaveLength(1);
+  });
+});
+
+describe('a blank externalId', () => {
+  it('stored by a released version is nobody: the first login keeps the anonymous history', async () => {
+    await store.set(store.KEYS.anonymousId, 'before');
+    await store.set(store.KEYS.externalId, '  ');
+    const sdk = await page();
+    await sdk.track('browsed');
+    await sdk.identify({ externalId: 'A' });
+
+    expect(await sdk.getAnonymousId()).toBe('before');
+    expect((await sdk.diagnostics()).hasAssertedIdentity).toBe(true);
+    const bodies = (await store.allEvents(store.QUEUE.events)).map((row) => JSON.stringify(row));
+    const sent = [...bodies, ...sentTo('/v1/events/send').map((c) => JSON.stringify(c.body))].join();
+    expect(sent).not.toContain('  ');
+  });
+
+  it('counts as not given', async () => {
+    const sdk = await page();
+    await sdk.identify({ externalId: 'A' });
+    const anonymous = await sdk.getAnonymousId();
+    await sdk.identify({ externalId: '  ' });
+
+    expect(await sdk.getAnonymousId()).toBe(anonymous);
+    expect(await store.get(store.KEYS.externalId)).toBe('A');
   });
 });
 
