@@ -73,6 +73,9 @@ async function record(path: string, code: number): Promise<void> {
   }
 }
 
+/** A request without an answer is given up after this. The event queue waits for one, in every tab. */
+const POST_TIMEOUT_MS = 30_000;
+
 export async function post<T = unknown>(
   baseUrl: string,
   path: string,
@@ -80,9 +83,10 @@ export async function post<T = unknown>(
   headers: Record<string, string> = {},
   authenticated = false,
 ): Promise<Response<T>> {
-  let response: globalThis.Response;
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), POST_TIMEOUT_MS);
   try {
-    response = await fetch(baseUrl + path, {
+    const response = await fetch(baseUrl + path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...SDK_HEADER, ...headers },
       body: JSON.stringify(body),
@@ -90,12 +94,16 @@ export async function post<T = unknown>(
       // first-party session to a cross-origin call for no reason.
       credentials: 'omit',
       keepalive: true,
+      signal: timeout.signal,
     });
+    // Inside, so an answer whose body never ends is given up as well.
+    return await settled<T>(path, response, authenticated);
   } catch {
     await record(path, CODE_NO_RESPONSE);
     return noResponse();
+  } finally {
+    clearTimeout(timer);
   }
-  return settled<T>(path, response, authenticated);
 }
 
 /**

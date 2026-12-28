@@ -463,6 +463,40 @@ describe('another tab', () => {
   });
 });
 
+describe('a request that never gets an answer', () => {
+  it('is given up, so it does not hold the queue for every tab', async () => {
+    let tail: Promise<unknown> = Promise.resolve();
+    const request = (_name: string, run: () => Promise<unknown>) => (tail = tail.then(run, run));
+    vi.stubGlobal('navigator', { language: 'en', locks: { request } });
+    await store.set(store.KEYS.clientKey, 'pub_x');
+    await store.set(store.KEYS.baseUrl, BASE_URL);
+    let hangs = true;
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ path: url.slice(BASE_URL.length), body: {} });
+      if (!hangs) return json(202);
+      return new Promise((_, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new DOMException('gone', 'AbortError')));
+      });
+    });
+    const one = await import('../src/events');
+    vi.resetModules();
+    const two = await import('../src/events');
+    await store.addEvent(store.QUEUE.events, '{"event":"a"}', 'k1');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const first = one.flush();
+      const second = two.flush();
+      await vi.waitUntil(async () => calls.length === 1);
+      hangs = false;
+      vi.advanceTimersByTime(30_000);
+      await Promise.all([first, second]);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await store.countEvents(store.QUEUE.events)).toBe(0);
+  });
+});
+
 describe('screen()', () => {
   it('collects nothing after a refused init(), as track()', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
