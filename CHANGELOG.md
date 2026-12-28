@@ -76,6 +76,9 @@ Breaking changes to the public surface wait for a major release, and are listed 
   server issues the device secret once. The browser now registers as a new installation when it has
   none.
 - **Two open tabs could send the same event twice.** Tabs now take turns delivering the queue.
+- **`screen()` skipped two checks `track()` makes.** Before `init()` it went ahead of the install
+  event, which was then never sent; after a refused `init()` it stored events that could not be
+  delivered.
 
 ## [1.3.1] — 2026-11-04
 

@@ -348,6 +348,25 @@ describe('a browser without its device secret', () => {
   });
 });
 
+describe('screen()', () => {
+  it('collects nothing after a refused init(), as track()', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sdk = await page({ clientKey: 'be_secret' });
+    await sdk.screen('home');
+    expect(await store.countEvents(store.QUEUE.events)).toBe(0);
+  });
+
+  it('before init() waits its turn, so the install event still leads', async () => {
+    await store.remove(store.KEYS.installationId);
+    respond = offline;
+    const sdk = await import('../src/index');
+    await sdk.screen('home');
+    await sdk.init({ clientKey: 'pub_x', baseUrl: BASE_URL, inApp: false, chat: false });
+    const names = (await store.allEvents(store.QUEUE.events)).map((r) => JSON.parse(r.body).event);
+    expect(names).toEqual(['arsel.app_installed', 'arsel.screen_view']);
+  });
+});
+
 describe('two tabs', () => {
   it('send a queued event once', async () => {
     // As navigator.locks: one holder at a time, across tabs.

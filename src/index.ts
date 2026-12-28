@@ -68,6 +68,17 @@ interface BufferedEvent {
 let preInitBuffer: BufferedEvent[] = [];
 let preInitOverflowWarned = false;
 
+function buffer(name: string, properties: EventProperties): void {
+  if (preInitBuffer.length < PRE_INIT_BUFFER_MAX) {
+    preInitBuffer.push({ name, properties, timestampMs: Date.now() });
+  } else if (!preInitOverflowWarned) {
+    preInitOverflowWarned = true;
+    console.warn(
+      `[arsel] more than ${PRE_INIT_BUFFER_MAX} events tracked before init() — dropping the rest. Call init() earlier.`,
+    );
+  }
+}
+
 function attachFlushTriggers(): void {
   // The service worker relays the reserved arsel_iam_sync push. Inert today —
   // nothing on the backend emits it — but wired so the day it does, an open tab
@@ -270,16 +281,7 @@ export async function track(
     return;
   }
   if (!ready) {
-    if (preInitBuffer.length >= PRE_INIT_BUFFER_MAX) {
-      if (!preInitOverflowWarned) {
-        preInitOverflowWarned = true;
-        console.warn(
-          `[arsel] more than ${PRE_INIT_BUFFER_MAX} events tracked before init() — dropping the rest. Call init() earlier.`,
-        );
-      }
-      return;
-    }
-    preInitBuffer.push({ name: trimmed, properties, timestampMs: Date.now() });
+    buffer(trimmed, properties);
     return;
   }
   await ready;
@@ -307,7 +309,12 @@ export async function screen(
     log('screen() called with a blank name — ignoring');
     return;
   }
+  if (!ready) {
+    buffer(SCREEN_EVENT, { ...properties, screen_name: trimmed });
+    return;
+  }
   await ready;
+  if (!started()) return;
   await enqueue(SCREEN_EVENT, { ...properties, screen_name: trimmed });
   inapp.observe('SCREEN_VIEW', trimmed, properties);
 }
