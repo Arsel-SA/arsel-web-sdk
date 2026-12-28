@@ -7,6 +7,30 @@ Breaking changes to the public surface wait for a major release, and are listed 
 
 ## [Unreleased]
 
+### Breaking changes
+
+No public function changed, so existing code builds as it is. These change what a call does. The backend
+stays compatible with every released SDK version, so nobody has to update.
+
+- **`identify()` with a different `externalId` now does a `reset()` first,** which gives a new anonymous ID
+  and drops the stored email and phone number.
+  *What to do:* pass the email and phone number again if they still apply, and do not keep the anonymous
+  ID across logins.
+- **After a logout, in-app messages and the chat wait until the server confirms it.** Without a connection
+  neither shows until the network is back.
+  *What to do:* nothing, unless your page expects one of them right after `reset()`. Do not rely on that.
+- **`reset()` and `identify()` resolve once the change is stored in the browser,** not when the server has it.
+  A logout that is still queued when the last tab closes is sent on the next visit.
+  *What to do:* you can await them before leaving the page. Do not read them as the server's confirmation.
+- **An `optOut()` that failed is sent later,** when the network is back or on the next page load. It answers
+  `false` as before.
+  *What to do:* call `promptForPush()` if the user changes their mind. An accepted prompt takes back an
+  opt-out that was not sent yet.
+- **The installation ID can change,** when the browser lost its device secret and registers again.
+  *What to do:* read it from `diagnostics()` when you need it instead of storing it for good.
+- **A blank `externalId` counts as not given.** It used to be stored.
+  *What to do:* call `reset()` to log somebody out, not `identify()` with an empty ID.
+
 ### Added
 
 - **Website chat.** The chat widget an organization switches on under Chat → Widget in the
@@ -67,13 +91,13 @@ Breaking changes to the public surface wait for a major release, and are listed 
 - **A logout could leave the previous person's messages behind.** Made offline, `reset()` never
   reached the server, so the browser kept getting their pushes, in-app messages and chat. An answer
   already on its way at logout was kept, and a delayed in-app message still appeared. `reset()` now
-  clears everything stored before it uses the network, is finished on the next page load or when the
-  network is back, and in-app messages and the chat wait until the server has moved the browser. Other
-  open tabs drop them too: at once, or when next looked at in a browser without `BroadcastChannel`.
+  clears everything stored before it uses the network, and is finished on the next page load or when the
+  network is back. Other open tabs drop them too: at once, or when next looked at in a browser without
+  `BroadcastChannel`.
 - **`identify()` as somebody else kept the previous person's details.** Without a `reset()` in
   between, their email and phone number were sent with the new `externalId` and the browser stayed on
-  their contact. A different `externalId` now resets first. Calls apply in the order they are made, so
-  `identify()` or `reset()` followed by `track()` needs no `await` in between. A blank `externalId` counts as not given.
+  their contact. Calls now apply in the order they are made, so `identify()` or `reset()` followed by
+  `track()` needs no `await` in between.
 - **A browser whose first registration answer was lost never got in-app messages or chat.** The
   server issues the device secret once. The browser now registers as a new installation when it has
   none.
@@ -84,12 +108,7 @@ Breaking changes to the public surface wait for a major release, and are listed 
   last person could land after the logout, and an `optOut()` made while the browser was being subscribed
   answered `false` and left it subscribed. The SDK now sends these one after the other, across tabs too,
   so the last call counts.
-- **An opt-out could be lost when it failed or the page closed.** `optOut()` is now stored first and sent
-  again when the network is back or on the next page load, unless the user accepts `promptForPush()`
-  before that.
-- **`reset()` and `identify()` waited for the server.** They now resolve once the change is stored in the
-  browser, so a site can await them before leaving the page. An event tracked right after `identify()`
-  still shows its in-app message.
+- **An opt-out could be lost when it failed or the page closed.** `optOut()` is now stored before it is sent.
 - **A browser with push that lost its device secret stayed on the last person after a logout,** and
   could not opt out. Both now register it again first.
 - **`screen()` skipped two checks `track()` makes.** Before `init()` it went ahead of the install
