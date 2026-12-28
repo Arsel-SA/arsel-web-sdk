@@ -14,8 +14,12 @@ stays compatible with every released SDK version, so nobody has to update.
 
 - **`identify()` with a different `externalId` now does a `reset()` first,** which gives a new anonymous ID
   and drops the stored email and phone number.
+  It also ends the open session, so the next return to the page starts a new one and can trigger "app
+  open" messages.
   *What to do:* pass the email and phone number again if they still apply, and do not keep the anonymous
   ID across logins.
+- **An in-app message on screen closes when the person changes.** No dismissal is reported for it.
+  *What to do:* nothing, unless you call `reset()` or `identify()` while a message you need is open.
 - **After a logout, in-app messages and the chat wait until the server confirms it.** Without a connection
   neither shows until the network is back.
   *What to do:* nothing, unless your page expects one of them right after `reset()`. Do not rely on that.
@@ -114,6 +118,12 @@ stays compatible with every released SDK version, so nobody has to update.
   answered `false` and left it subscribed. The SDK now sends these one after the other, across tabs too,
   so the last call counts.
 - **An opt-out could be lost when it failed or the page closed.** `optOut()` is now stored before it is sent.
+- **A large batch of events could block the queue for good.** Browsers refuse `keepalive` requests of more
+  than 64 KiB in all. Such a batch is now sent as a normal request, so it can be cut off when the page
+  closes, and then goes out on the next one.
+- **A logout that failed once waited until the tab was looked at again.** It is now tried again after 5
+  seconds, then ever more slowly, up to 7.5 minutes apart.
+- **A logout in another tab could leave this one without in-app messages** until it was looked at again.
 - **A browser with push that lost its device secret stayed on the last person after a logout,** and
   could not opt out. Both now register it again first.
 - **`screen()` skipped two checks `track()` makes.** Before `init()` it went ahead of the install
