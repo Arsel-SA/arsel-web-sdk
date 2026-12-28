@@ -155,7 +155,8 @@ anonymous id** so the next person on this browser doesn't inherit the previous o
 A registered browser is then re-registered under the new id, which moves its push subscription
 off the previous person's contact — without that, they would keep receiving that person's pushes.
 In-app messages and the chat wait until that request has succeeded. Made offline, it is sent when the
-network is back or on the next page load; events are recorded and delivered as usual meanwhile.
+network is back or on the next page load; events are recorded and delivered as usual meanwhile. An
+`optOut()` made before it and not delivered yet goes first, so that it counts for the person who made it.
 
 The promise resolves once everything of the person is removed from this browser and the logout is
 stored. It does not wait for the server, so you can await it before leaving the page.
@@ -241,11 +242,12 @@ flushNow(): Promise<void>
 ```
 
 Delivers everything queued now, instead of on the next natural drain. Resolves when the queue is
-empty or hits a retryable failure. Useful before redirecting to an external payment page, and in
+empty or hits a retryable failure, or after about ten seconds when another tab is still sending: then
+events can still be queued, and go out once that tab is done. Useful before redirecting to an external payment page, and in
 tests. Not needed in normal operation.
 
-Serialised: calling it while a drain is in flight returns that drain's promise rather than starting a
-second one.
+Serialised: calling it while a drain is in flight returns that drain's promise, which then covers what
+was queued before the call.
 
 ---
 

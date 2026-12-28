@@ -586,6 +586,6 @@ describe('two tabs', () => {
 
     await Promise.all([one.flush(), two.flush()]);
 
-    expect(sentTo('/v1/events/send')).toHaveLength(1);
+    expect(sentTo('/v1/events/send').filter((c) => c.body.event === 'a')).toHaveLength(1);
   });
 });

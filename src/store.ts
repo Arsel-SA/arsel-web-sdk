@@ -105,6 +105,15 @@ export function update<T>(key: string, change: (stored: T | null) => T | null): 
   }).then(() => next);
 }
 
+/** In one transaction, so calls made right after each other are stored in that order. */
+export function setWithPerson(key: string, value: (anonymousId: string) => unknown): Promise<unknown> {
+  return tx(KV_STORE, 'readwrite', (s) => {
+    const person = s.get(KEYS.anonymousId);
+    person.addEventListener('success', () => s.put(value(person.result), key));
+    return person;
+  });
+}
+
 /** The server's secret for `installationId`, unless this browser became another installation meanwhile. */
 export function setSecret(installationId: string, deviceSecret: string): Promise<unknown> {
   return tx(KV_STORE, 'readwrite', (s) => {
@@ -134,8 +143,14 @@ export function addEvent(
   );
 }
 
-export function allEvents(store: QueueStore): Promise<PendingEvent[]> {
-  return tx<PendingEvent[]>(store, 'readonly', (s) => s.getAll());
+/** Oldest first, all of them or the first `max`. */
+export function allEvents(store: QueueStore, max?: number): Promise<PendingEvent[]> {
+  return tx<PendingEvent[]>(store, 'readonly', (s) => s.getAll(null, max));
+}
+
+/** Everything up to and including `lastId`. */
+export function removeEvents(store: QueueStore, lastId: number): Promise<unknown> {
+  return tx(store, 'readwrite', (s) => s.delete(IDBKeyRange.upperBound(lastId)));
 }
 
 export function removeEvent(store: QueueStore, id: number): Promise<unknown> {
@@ -172,8 +187,10 @@ export const KEYS = {
   vapidKeyVersion: 'vapid_key_version',
   endpoint: 'endpoint',
   subscriptionStatus: 'subscription_status',
-  /** `{ id, state }` of the last `optOut()`, from before it is sent. */
+  /** `{ id, person, state }` of the last `optOut()`, from before it is sent. */
   optOut: 'opt_out',
+  /** Id of the last event in the request that was sent last. */
+  eventBatch: 'event_batch',
   /** `{ id, untilMs, locked }` — the page delivering the event queue. */
   eventSender: 'event_sender',
   installReported: 'install_reported',
@@ -237,7 +254,7 @@ export async function rotateAnonymousId(): Promise<string> {
  * done. When somebody did, it may have moved the browser back to `sent`, also after the logout's own
  * registration: true, and the logout has to be told again.
  */
-export async function settleRebind(sent: string, reached: boolean): Promise<boolean> {
+export async function settleRebind(sent: string | undefined, reached: boolean): Promise<boolean> {
   let overtaken = false;
   await tx(KV_STORE, 'readwrite', (s) => {
     const person = s.get(KEYS.anonymousId);

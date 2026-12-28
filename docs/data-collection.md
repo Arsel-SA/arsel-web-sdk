@@ -18,7 +18,8 @@ another origin, and nothing is readable cross-origin.
 | `installation_id` | a random UUID naming this browser profile | first push subscribe | — |
 | `device_secret` | authenticates engagements | push registration | — |
 | `vapid_key_version`, `endpoint` | push subscription bookkeeping | push subscribe | — |
-| `opt_out` | a random id for the last `optOut()`, and whether the server knows of it | `optOut()` | — |
+| `opt_out` | a random id for the last `optOut()`, the `anonymous_id` that made it, and whether the server knows of it | `optOut()` | — |
+| `event_batch` | the number of the last event in the latest request | sending events | — |
 | `event_sender` | which open page is delivering the queued events, and until when | sending events | when done |
 | `install_reported` | that `arsel.app_installed` has been emitted | first `init()` | — |
 | `session_started_at`, `backgrounded_at` | session boundaries | visibility changes | `reset()` |

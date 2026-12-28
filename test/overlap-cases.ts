@@ -33,6 +33,8 @@ let load = 0;
 class Server {
   rows = new Map<string, { person: unknown; endpoint?: unknown; revoked: boolean; secret: string }>();
   requests = 0;
+  /** Whose consent an opt-out changed. */
+  optedOut = new Set<unknown>();
   hold: Hold | null = null;
   release = (): void => {};
   /** Whether a held request reaches the server late, or only its answer does. */
@@ -65,6 +67,7 @@ class Server {
     const row = this.rows.get(id);
     if (path.endsWith('/unsubscribe')) {
       if (!row || row.secret !== secret) return json(404);
+      if (!row.revoked && row.endpoint) this.optedOut.add(row.person);
       row.revoked = true;
       return json(200);
     }
@@ -72,7 +75,7 @@ class Server {
     const holder = [...this.rows].find(([other, r]) => other !== id && body.endpoint && r.endpoint === body.endpoint);
     if (holder) this.rows.delete(holder[0]);
     const next = {
-      person: !row && holder ? holder[1].person : body.anonymousId,
+      person: !row && holder ? holder[1].person : (body.anonymousId ?? row?.person),
       endpoint: body.endpoint ?? row?.endpoint,
       revoked: row?.revoked ?? holder?.[1].revoked ?? false,
       secret: row?.secret ?? `secret-of-${id}`,
@@ -256,6 +259,9 @@ export const everyPair = (where: keyof typeof SETTINGS) => describe(where, () =>
             const answers = await Promise.all([next === 'reload' ? null : one, two]);
             await quiet();
             await expectLastPerson();
+            if (first === 'optOut()' && (second === 'reset()' || second === 'identify(B)')) {
+              expect([...server.optedOut].filter((who) => who !== 'of-a')).toEqual([]);
+            }
             // Asked for push after the opt-out: whichever counted, the browser knows. The answer in the
             // other tab can be older than the opt-out, which waits for nobody.
             if (first === 'optOut()' && second === 'promptForPush()') {

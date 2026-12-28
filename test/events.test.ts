@@ -40,6 +40,7 @@ async function enqueueOffline(names: string[]) {
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
   for (const name of names) await enqueue(name, {});
   await flush().catch(() => {}); // join any in-flight drain before swapping fetch
+  await set(KEYS.eventBatch, null); // queued, as if none was tried yet
   // Those failed sends armed the real backoff gate. The helper's job is to
   // leave events queued, not to leave the SDK mid-retry, so clear it.
   resetRetryPacing();
@@ -390,5 +391,69 @@ describe('retry pacing', () => {
     const failMock = mockFetch(503);
     await flush();
     expect(failMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('no event is stuck or counted twice', () => {
+  /** As the backend: a key it has seen is answered and not counted again. */
+  function server() {
+    const seen = new Set<string>();
+    const counted: string[] = [];
+    const accept = (init: RequestInit) => {
+      const key = (init.headers as Record<string, string>)['Idempotency-Key']!;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const body = JSON.parse(String(init.body));
+      for (const item of body.events ?? [body]) counted.push(item.event);
+    };
+    return { counted, accept };
+  }
+
+  beforeEach(async () => {
+    resetRetryPacing();
+    await clearEvents();
+    await set(KEYS.clientKey, CLIENT_KEY);
+    await set(KEYS.baseUrl, BASE_URL);
+  });
+
+  it('one saved while a send is finishing goes out with it', async () => {
+    const stuck: number[] = [];
+    vi.stubGlobal('fetch', async () => new Response('{}', { status: 202 }));
+    const wait = async (n: number) => {
+      for (let i = 0; i < n; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+    // The browser takes a moment to give a lock back.
+    vi.stubGlobal('navigator', { locks: { request: async (_: string, __: unknown, run: () => Promise<unknown>) => {
+      await run();
+      await wait(3);
+    } } });
+    for (let turns = 0; turns < 60; turns += 1) {
+      await enqueue('a', {});
+      await wait(turns);
+      await enqueue('b', {});
+      await wait(100); // no flush() here: it would send what was forgotten
+      if ((await allEvents(QUEUE.events)).length) stuck.push(turns);
+      await clearEvents();
+    }
+    expect(stuck).toEqual([]);
+  });
+
+  it('a request cut off by a navigation is sent again as it was, and newer events after it', async () => {
+    const { counted, accept } = server();
+    vi.stubGlobal('fetch', (_: string, init: RequestInit) => (accept(init), new Promise(() => {})));
+    vi.resetModules();
+    const left = await import('../src/events');
+    await left.enqueue('a', {});
+    await vi.waitFor(() => expect(counted).toEqual(['a']));
+    await set(KEYS.eventSender, null); // the lock of a closed page is free at once
+    vi.stubGlobal('fetch', async (_: string, init: RequestInit) => (accept(init), new Response('{}', { status: 202 })));
+    vi.resetModules();
+    const next = await import('../src/events');
+
+    await next.enqueue('b', {});
+    await next.flush();
+
+    expect(counted).toEqual(['a', 'b']);
+    expect(await allEvents(QUEUE.events)).toHaveLength(0);
   });
 });

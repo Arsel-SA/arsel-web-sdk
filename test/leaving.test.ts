@@ -185,6 +185,90 @@ it('loads in a browser without crypto.randomUUID', async () => {
   await expect(import('../src/index')).resolves.toBeDefined();
 });
 
+describe('an opt-out made before a logout counts for the person who made it', () => {
+  /** What the server did, in order, and for whom. */
+  let done: string[];
+  let optOutAnswer: number;
+  const person = async () => String(await store.get(store.KEYS.anonymousId));
+  const offline = () => Promise.reject(new TypeError('offline'));
+  const online: Answer = (path, body) => {
+    if (path.endsWith(REGISTER)) done.push(`moved to ${body.anonymousId ?? 'nobody else'}`);
+    if (!path.endsWith('/unsubscribe')) return json(200, { status: 'ACTIVE', vapidPublicKey: 'AQIDBA', keyVersion: 1 });
+    if (optOutAnswer === 200) done.push('opt-out');
+    return json(optOutAnswer);
+  };
+
+  beforeEach(async () => {
+    done = [];
+    optOutAnswer = 200;
+    const { sdk, ready } = await page();
+    await ready;
+    respond = offline;
+    await sdk.optOut();
+    await sdk.reset();
+    await sdk.identify({ externalId: 'B' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    respond = online;
+  });
+
+  it('is sent before the browser moves to the next one', async () => {
+    await (await page()).ready;
+    await vi.waitFor(async () => expect(done).toContain(`moved to ${await person()}`));
+    expect(done).toEqual(['opt-out', `moved to ${await person()}`]);
+  });
+
+  it('keeps the browser where it is while the server fails to take it', async () => {
+    optOutAnswer = 500;
+    await (await page()).ready;
+    await vi.waitFor(() => expect(sentTo('/unsubscribe').length).toBeGreaterThan(1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(done).toEqual([]);
+
+    optOutAnswer = 200;
+    await (await page()).ready;
+    await vi.waitFor(async () => expect(done).toContain(`moved to ${await person()}`));
+    expect(done[0]).toBe('opt-out');
+  });
+
+  it('is not carried over when the server refuses it for good', async () => {
+    optOutAnswer = 404;
+    await (await page()).ready;
+    await vi.waitFor(async () => expect(done).toContain(`moved to ${await person()}`));
+
+    optOutAnswer = 200;
+    await (await page()).ready;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(done).not.toContain('opt-out');
+  });
+});
+
+it('optOut(), then promptForPush(), neither awaited: the later one counts', async () => {
+  await store.remove(store.KEYS.deviceSecret);
+  await store.remove(store.KEYS.endpoint);
+  await store.remove(store.KEYS.installationId);
+  respond = (path) => json(200, path.endsWith('/config') ? { vapidPublicKey: 'AQIDBA', keyVersion: 1 } : { status: 'ACTIVE', deviceSecret: 's' });
+  Notification.requestPermission = async () => 'granted';
+  const { sdk, ready } = await page({ serviceWorkerPath: '/sw.js' });
+  await ready;
+  void sdk.optOut();
+  await expect(sdk.promptForPush()).resolves.toBe(true);
+});
+
+it('an opt-out made after a logout counts for the next person', async () => {
+  const { sdk, ready } = await page();
+  await ready;
+  respond = () => Promise.reject(new TypeError('offline'));
+  await sdk.reset();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  calls = [];
+  respond = () => json(200, { status: 'ACTIVE' });
+
+  expect(await sdk.optOut()).toBe(true);
+
+  const order = calls.map((c) => c.path.split('/').at(-1)).filter((p) => p !== 'send');
+  expect(order).toEqual(['subscriptions', 'unsubscribe']);
+});
+
 describe('returns before the server answers', () => {
   it.each([
     ['reset()', (sdk: typeof import('../src/index')) => sdk.reset()],

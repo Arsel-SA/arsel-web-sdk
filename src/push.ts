@@ -1,5 +1,5 @@
 import { withLock } from './lock';
-import { KEYS, anonymousId, get, remove, set, setInstallation, setSecret, settleRebind, update } from './store';
+import { KEYS, anonymousId, get, remove, set, setInstallation, setSecret, setWithPerson, settleRebind, update } from './store';
 import { RESULT, getJson, post } from './transport';
 import type { Result } from './transport';
 import type { WebPushConfig } from './types';
@@ -239,6 +239,8 @@ export async function subscribe(asked?: string | null): Promise<boolean> {
 
 interface OptOut {
   id: string;
+  /** Anonymous id of who asked. An opt-out changes the contact this browser is on when it arrives. */
+  person: string;
   /**
    * - `pending`: the server still has to hear of it.
    * - `held`: nothing was registered, so there is nothing to tell it. Nothing may subscribe this
@@ -246,6 +248,12 @@ interface OptOut {
    * - `withdrawn`: the user asked for push afterwards.
    */
   state: 'pending' | 'held' | 'sent' | 'withdrawn';
+}
+
+/** The opt-out the server still has to hear of, and whether its person has left since. */
+async function waitingOptOut(): Promise<(OptOut & { leftSince: boolean }) | null> {
+  const wish = await get<OptOut>(KEYS.optOut);
+  return wish?.state === 'pending' ? { ...wish, leftSince: wish.person !== (await anonymousId()) } : null;
 }
 
 export const lastOptOut = async (): Promise<string | null> => (await get<OptOut>(KEYS.optOut))?.id ?? null;
@@ -273,17 +281,17 @@ async function runSubscribe(): Promise<boolean> {
   const subscription = await trySubscribe(registration, config.vapidPublicKey);
   if (!subscription) return false;
 
-  return sendSubscription(subscription, config.keyVersion);
+  return sendSubscription(subscription, config.keyVersion, await anonymousId());
 }
 
 async function sendSubscription(
   subscription: PushSubscription,
   keyVersion: number,
+  anon: string | undefined,
 ): Promise<boolean> {
-  const [clientKey, baseUrl, anon] = await Promise.all([
+  const [clientKey, baseUrl] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
-    anonymousId(),
   ]);
   if (!clientKey || !baseUrl) return false;
 
@@ -338,7 +346,7 @@ async function sendSubscription(
 
 /** The user said no. Written down before anything is waited for, so closing the page does not lose it. */
 export function noteOptOut(): Promise<unknown> {
-  return set(KEYS.optOut, { id: crypto.randomUUID(), state: 'pending' } satisfies OptOut);
+  return setWithPerson(KEYS.optOut, (person): OptOut => ({ id: crypto.randomUUID(), person, state: 'pending' }));
 }
 
 /**
@@ -354,35 +362,41 @@ export async function optOut(): Promise<boolean> {
 /**
  * Tells the server about an opt-out it has not heard of. True once it knows.
  *
- * Does not wait for what is on its way when the browser has its secret: a registration that lands later
+ * Without a logout to finish, it does not wait for what is on its way: a registration that lands later
  * does not undo a revocation, and the page may be about to close.
  */
 export async function finishOptOut(): Promise<boolean> {
-  const wish = await get<OptOut>(KEYS.optOut);
-  if (wish?.state !== 'pending') return wish?.state === 'sent';
-  if (!(await get<string>(KEYS.deviceSecret))) return inTurn(registerThenOptOut);
-  const sending = sendOptOut(wish.id);
-  // What is asked for next still comes after it.
-  lastTurn = Promise.all([lastTurn, sending]).catch(() => {});
-  return sending;
-}
-
-async function registerThenOptOut(): Promise<boolean> {
-  const wish = await get<OptOut>(KEYS.optOut);
-  if (wish?.state !== 'pending') return wish?.state === 'sent';
-  if (!(await get<string>(KEYS.deviceSecret))) {
-    if (!(await get<string>(KEYS.endpoint))) {
-      await settleOptOut(wish.id, 'held');
-      return false;
-    }
-    // Subscribed, and the secret is gone: the server goes on sending until it hears this with a new one.
-    await registerAgain();
-    if (!(await get<string>(KEYS.deviceSecret))) return false;
+  const wish = await waitingOptOut();
+  if (wish && (await get<string>(KEYS.deviceSecret)) && !(await get<string>(KEYS.rebindPending))) {
+    const sending = sendOptOut(wish);
+    // What is asked for next still comes after it.
+    lastTurn = Promise.all([lastTurn, sending]).catch(() => {});
+    return sending;
   }
-  return sendOptOut(wish.id);
+  if (wish) await inTurn(optOutInTurn);
+  return (await get<OptOut>(KEYS.optOut))?.state === 'sent';
 }
 
-async function sendOptOut(id: string): Promise<boolean> {
+/** Before a logout that came after it, and after one that came before it. */
+async function optOutInTurn(): Promise<void> {
+  const wish = await waitingOptOut();
+  if (!wish) return;
+  const ready = async () =>
+    (await get<string>(KEYS.deviceSecret)) && (wish.leftSince || !(await get<string>(KEYS.rebindPending)));
+  if (!(await ready())) {
+    const [secret, endpoint] = await Promise.all([get<string>(KEYS.deviceSecret), get<string>(KEYS.endpoint)]);
+    // Without a secret but subscribed, the server goes on sending until it hears this with a new one. A
+    // page that cannot get one must not hold a logout back.
+    if (!secret && (!endpoint || (wish.leftSince && (await currentSubscription()) === undefined))) {
+      await settleOptOut(wish.id, 'held');
+      return;
+    }
+    await registerAgain(wish.leftSince ? undefined : wish.person);
+  }
+  if (await ready()) await sendOptOut(wish);
+}
+
+async function sendOptOut({ id, leftSince }: { id: string; leftSince: boolean }): Promise<boolean> {
   const [clientKey, baseUrl, installationId, deviceSecret] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
@@ -398,7 +412,11 @@ async function sendOptOut(id: string): Promise<boolean> {
     { 'X-Arsel-Device-Auth': deviceSecret },
     true,
   );
-  if (response.result !== RESULT.success) return false;
+  if (response.result !== RESULT.success) {
+    // Refused for good: tried again after the logout, it would count for the next person.
+    if (leftSince && response.result !== RESULT.retryable) await settleOptOut(id, 'held');
+    return false;
+  }
   // The browser keeps its PushSubscription — the revocation is server-side, and
   // the endpoint is what a later re-subscribe reuses. Recording the status is
   // what stops `isSubscribed()` reporting this browser as reachable.
@@ -409,7 +427,7 @@ async function sendOptOut(id: string): Promise<boolean> {
 
 /** Not when the user said something else since. */
 function settleOptOut(id: string, state: OptOut['state']): Promise<unknown> {
-  return update<OptOut>(KEYS.optOut, (last) => (last?.id === id ? { id, state } : last));
+  return update<OptOut>(KEYS.optOut, (last) => (last?.id === id ? { ...last, state } : last));
 }
 
 /**
@@ -467,7 +485,7 @@ async function runReconcile(): Promise<void> {
 
   const fresh = await trySubscribe(registration, config.vapidPublicKey);
   if (!fresh) return;
-  await sendSubscription(fresh, config.keyVersion);
+  await sendSubscription(fresh, config.keyVersion, await anonymousId());
 }
 
 export async function isSubscribed(): Promise<boolean> {
@@ -508,14 +526,13 @@ export async function isSubscribed(): Promise<boolean> {
  */
 export async function registerDevice(): Promise<boolean> {
   const registered = async () => Boolean(await get<string>(KEYS.deviceSecret));
-  return (await registered()) || inTurn(async () => (await registered()) || registerWithoutPush());
+  return (await registered()) || inTurn(async () => (await registered()) || registerWithoutPush(await anonymousId()));
 }
 
-async function registerWithoutPush(): Promise<boolean> {
-  const [clientKey, baseUrl, anon, subscribed] = await Promise.all([
+async function registerWithoutPush(anon: string | undefined): Promise<boolean> {
+  const [clientKey, baseUrl, subscribed] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
-    anonymousId(),
     get<string>(KEYS.endpoint),
   ]);
   if (!clientKey || !baseUrl) return false;
@@ -555,7 +572,7 @@ async function registerWithoutPush(): Promise<boolean> {
 }
 
 /** After every registration. True when it reached the server. */
-async function settled(anon: string, result: Result): Promise<boolean> {
+async function settled(anon: string | undefined, result: Result): Promise<boolean> {
   const reached = result === RESULT.success;
   // Not awaited: a turn must not wait for another.
   if (await settleRebind(anon, reached)) void rebind().catch(() => {});
@@ -573,7 +590,7 @@ async function settled(anon: string, result: Result): Promise<boolean> {
 async function renewInstallation(
   clientKey: string,
   baseUrl: string,
-  anon: string,
+  anon: string | undefined,
   subscription: PushSubscription | null,
 ): Promise<boolean> {
   const installationId = crypto.randomUUID();
@@ -593,7 +610,7 @@ function postInAppOnly(
   clientKey: string,
   baseUrl: string,
   installationId: string,
-  anon: string,
+  anon: string | undefined,
   overrides: Record<string, unknown> = {},
 ) {
   return post<{ deviceSecret?: string }>(baseUrl, subscriptionsPath(clientKey), {
@@ -639,12 +656,18 @@ export function rebind(): Promise<void> {
     // Never registered: nothing is bound to anyone yet.
     if (!(await get<string>(KEYS.installationId))) await remove(KEYS.rebindPending);
     // One turn covers every logout made before it.
-    if (await get<string>(KEYS.rebindPending)) await registerAgain();
+    if (!(await get<string>(KEYS.rebindPending))) return;
+    // An opt-out from before the logout goes first, and the logout waits for it.
+    if ((await waitingOptOut())?.leftSince) await optOutInTurn();
+    if (!(await waitingOptOut())?.leftSince) await registerAgain(await anonymousId());
   });
 }
 
-/** Under the current anonymous id, and with a new secret when this browser has none. */
-async function registerAgain(): Promise<void> {
+/**
+ * For `anon`, and with a new secret when this browser has none. Without an id the server leaves the
+ * browser on the contact it is on.
+ */
+async function registerAgain(anon: string | undefined): Promise<void> {
   const [endpoint, keyVersion] = await Promise.all([
     get<string>(KEYS.endpoint),
     get<number>(KEYS.vapidKeyVersion),
@@ -653,10 +676,10 @@ async function registerAgain(): Promise<void> {
   // body reports NOT_DETERMINED, which would mark a granted device unreachable.
   const subscription = endpoint ? await currentSubscription() : null;
   if (subscription && keyVersion != null) {
-    await sendSubscription(subscription, keyVersion);
-    if (!(await get<string>(KEYS.rebindPending)) && (await get<string>(KEYS.deviceSecret))) return;
+    await sendSubscription(subscription, keyVersion, anon);
+    if ((await get<string>(KEYS.rebindPending)) !== anon && (await get<string>(KEYS.deviceSecret))) return;
   }
-  await registerWithoutPush();
+  await registerWithoutPush(anon);
 }
 
 /**

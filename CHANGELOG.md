@@ -26,6 +26,9 @@ stays compatible with every released SDK version, so nobody has to update.
   `false` as before.
   *What to do:* call `promptForPush()` if the user changes their mind. An accepted prompt takes back an
   opt-out that was not sent yet.
+- **`flushNow()` can return with events still queued,** when another tab holds the queue for more than ten
+  seconds.
+  *What to do:* treat it as an attempt. The events go out once that tab is done.
 - **The installation ID can change,** when the browser lost its device secret and registers again.
   *What to do:* read it from `diagnostics()` when you need it instead of storing it for good.
 - **A blank `externalId` counts as not given.** It used to be stored.
@@ -101,6 +104,8 @@ stays compatible with every released SDK version, so nobody has to update.
 - **A browser whose first registration answer was lost never got in-app messages or chat.** The
   server issues the device secret once. The browser now registers as a new installation when it has
   none.
+- **An event could be counted twice when the page was left during its request.** The next page now repeats
+  that request with the same events and key, so the server recognises it.
 - **Two open tabs could send the same event twice.** Tabs now take turns delivering the queue,
   also where the browser has no Web Locks, refuses them or never frees one, and a request that gets no
   answer in 30 seconds is given up and tried again.
