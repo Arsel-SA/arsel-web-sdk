@@ -83,6 +83,16 @@ describe('reset()', () => {
     expect(await cached()).toBeNull();
   });
 
+  it('forgets the person and their messages in the same step as it changes the id', async () => {
+    const { KEYS } = store;
+    const theirs = [KEYS.externalId, KEYS.email, KEYS.phoneNumber, KEYS.sessionStartedAt, KEYS.inAppBundle];
+    for (const key of theirs) await store.set(key, 'of A');
+
+    await store.rotateAnonymousId();
+
+    expect(await Promise.all(theirs.map((key) => store.get(key)))).toEqual(theirs.map(() => null));
+  });
+
   it('throws away an in-app answer for the previous person that lands afterwards', async () => {
     let release = (): void => {};
     const held = new Promise<void>((resolve) => {
@@ -441,6 +451,31 @@ describe('another tab', () => {
       expect(inapp.snapshot().messages).toBe(0);
       expect(state.current().messages).toHaveLength(0);
     });
+  });
+
+  it('that logs out while this one is fetching: the next person still gets their messages here', async () => {
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }));
+    vi.stubGlobal('window', new EventTarget());
+    respond = forA;
+    const { inapp, other } = await twoTabs();
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let gets = 0;
+    respond = async (path) => {
+      if (!path.includes('/in-app/bundle')) return json(200);
+      gets += 1;
+      if (gets > 1) return json(200, bundle('for-b'));
+      await held;
+      return json(200, bundle('for-a'));
+    };
+    void inapp.refresh(true);
+    await vi.waitFor(() => expect(gets).toBe(1));
+
+    await other.reset();
+    await wait();
+    release();
+
+    await vi.waitFor(() => expect(inapp.pick(Date.now(), 'CUSTOM_EVENT', 'go', {})?.messageId).toBe('for-b'));
   });
 
   it('is noticed when this one is looked at again, where BroadcastChannel is missing', async () => {

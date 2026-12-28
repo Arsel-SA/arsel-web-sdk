@@ -51,6 +51,24 @@ describe('post', () => {
     expect(headers['Content-Type']).toBe('application/json');
   });
 
+  it('asks for keepalive only while the browser has room for it: 64 KiB for all of them, in bytes', async () => {
+    const answers: (() => void)[] = [];
+    const fetchMock = vi.fn((_url: string, _init: RequestInit) =>
+      new Promise<Response>((resolve) => answers.push(() => resolve(new Response('{}')))));
+    vi.stubGlobal('fetch', fetchMock);
+    const send = (text: string) => post('https://api.example.com', '/v1/x', { text });
+    const kept = () => fetchMock.mock.calls.map(([, init]) => init.keepalive);
+
+    const first = [send('ع'.repeat(33_000)), send('x'.repeat(40_000)), send('x'.repeat(30_000)), send('x')];
+    expect(kept()).toEqual([false, true, false, true]);
+
+    for (const answer of answers) answer();
+    await Promise.all(first);
+    void send('x'.repeat(40_000));
+    expect(kept().at(-1)).toBe(true);
+    answers.at(-1)!();
+  });
+
   it('a network failure is retryable with no status code', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
 

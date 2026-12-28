@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Locks } from './locks';
 
 /** What is asked for just before a page goes away, and browsers whose locks do not work. */
@@ -406,3 +406,76 @@ it('a lock whose holder is slow, not gone: the logout made meanwhile still wins'
   expect(people.at(-1)).toBe(await store.get(store.KEYS.anonymousId));
   await vi.waitFor(async () => expect(await store.get(store.KEYS.rebindPending)).toBeNull());
 }, 30_000);
+
+describe('a logout the server did not take', () => {
+  afterEach(() => vi.useRealTimers());
+  const settle = async () => {
+    for (let turn = 0; turn < 60; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  /** Only the SDK's own waits: storage goes on by itself. */
+  const pass = async (ms: number) => {
+    vi.advanceTimersByTime(ms);
+    await settle();
+  };
+
+  it('is told again by a tab that stays open, and the next messages come then', async () => {
+    const { sdk, ready } = await page({ inApp: true });
+    await ready;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const online = respond;
+    respond = (path, body) => (path.endsWith(REGISTER) ? json(503) : online(path, body));
+    calls = [];
+    await sdk.reset();
+    await settle();
+    respond = online;
+    expect(await store.get(store.KEYS.rebindPending)).not.toBeNull();
+    expect(calls.filter((c) => c.path.includes('/in-app/bundle'))).toHaveLength(0);
+
+    await pass(7_500);
+
+    expect(await store.get(store.KEYS.rebindPending)).toBeNull();
+    expect(calls.filter((c) => c.path.includes('/in-app/bundle'))).toHaveLength(1);
+    const sent = calls.length;
+    await pass(3_600_000);
+    expect(calls).toHaveLength(sent);
+  });
+
+  it('is told ever more slowly during a long outage', async () => {
+    const { sdk, ready } = await page();
+    await ready;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    respond = () => json(503);
+    calls = [];
+    await sdk.reset();
+    await settle();
+    const perHour: number[] = [];
+    for (let hour = 0; hour < 3; hour += 1) {
+      const before = sentTo(REGISTER).length;
+      for (let second = 0; second < 3600; second += 10) {
+        vi.advanceTimersByTime(10_000);
+        if (vi.getTimerCount() === 0 || second % 60 === 0) await settle();
+      }
+      perHour.push(sentTo(REGISTER).length - before);
+    }
+
+    expect(perHour[0]).toBeGreaterThan(5);
+    expect(perHour[2]).toBeLessThanOrEqual(24);
+  });
+});
+
+it('registerDevice() does not move the browser before an opt-out from before the logout', async () => {
+  const { push, ready } = await page();
+  await ready;
+  await store.remove(store.KEYS.deviceSecret);
+  await push.noteOptOut();
+  await store.rotateAnonymousId();
+  const next = await store.get(store.KEYS.anonymousId);
+  calls = [];
+  respond = (path, body) => json(200, path.endsWith(REGISTER) && body.installationId !== 'inst' ? { deviceSecret: 'new' } : {});
+
+  await push.registerDevice();
+
+  const order = calls.map((c) => (c.path.endsWith('/unsubscribe') ? 'opt-out' : c.body.anonymousId === next ? 'moved' : 'stayed'));
+  expect(order).toContain('opt-out');
+  expect(order.indexOf('opt-out')).toBeLessThan(order.indexOf('moved'));
+});

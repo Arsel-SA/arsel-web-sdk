@@ -76,6 +76,14 @@ async function record(path: string, code: number): Promise<void> {
 /** A request without an answer is given up after this. The queues wait for one, in every tab. */
 export const ANSWER_TIMEOUT_MS = 30_000;
 
+/**
+ * Browsers refuse a `keepalive` request when the bodies of all those on their way pass 64 KiB, and a
+ * refused one looks like being offline: a large batch would block its queue for good. Some room is left
+ * for the site's own.
+ */
+const KEEPALIVE_ROOM = 60 * 1024;
+let keptAlive = 0;
+
 export async function post<T = unknown>(
   baseUrl: string,
   path: string,
@@ -85,15 +93,19 @@ export async function post<T = unknown>(
 ): Promise<Response<T>> {
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), ANSWER_TIMEOUT_MS);
+  const payload = JSON.stringify(body);
+  const size = new TextEncoder().encode(payload).length;
+  const keepalive = keptAlive + size <= KEEPALIVE_ROOM;
+  if (keepalive) keptAlive += size;
   try {
     const response = await fetch(baseUrl + path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...SDK_HEADER, ...headers },
-      body: JSON.stringify(body),
+      body: payload,
       // The SDK never relies on cookies, and sending them would attach a
       // first-party session to a cross-origin call for no reason.
       credentials: 'omit',
-      keepalive: true,
+      keepalive,
       signal: timeout.signal,
     });
     // Inside, so an answer whose body never ends is given up as well.
@@ -103,6 +115,7 @@ export async function post<T = unknown>(
     return noResponse();
   } finally {
     clearTimeout(timer);
+    if (keepalive) keptAlive -= size;
   }
 }
 

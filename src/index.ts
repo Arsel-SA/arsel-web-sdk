@@ -11,6 +11,7 @@ import type { ChatState } from './chat-types';
 import { mountChat } from './chat-view';
 import * as inapp from './inapp';
 import { render } from './inapp-view';
+import type { ViewHandle } from './inapp-view';
 import { hasDeviceIdentity, reportInstall } from './install';
 import * as push from './push';
 import * as session from './session';
@@ -230,6 +231,10 @@ export function init(config: ArselConfig): Promise<void> {
     else if (config.serviceWorkerPath) await push.register(config.serviceWorkerPath);
 
     await tabs.watch(personChangedElsewhere);
+    push.onLateRebind(() => {
+      void push.finishOptOut().catch(() => {});
+      void inapp.load();
+    });
     const inAppOptions = resolveInAppOptions(config.inApp);
     session.attach(inAppOptions ? inapp.onSessionOpen : undefined);
     attachFlushTriggers();
@@ -435,12 +440,6 @@ export async function reset(): Promise<void> {
 
 /** Everything about the person that is stored here. No network, so nothing of theirs outlives this call. */
 async function forgetPerson(): Promise<void> {
-  await Promise.all([
-    remove(KEYS.externalId),
-    remove(KEYS.email),
-    remove(KEYS.phoneNumber),
-    remove(KEYS.sessionStartedAt),
-  ]);
   tabs.announce(await rotateAnonymousId());
   await clearMessages();
 }
@@ -448,6 +447,10 @@ async function forgetPerson(): Promise<void> {
 /** What this tab holds of the last person's messages. */
 async function clearMessages(): Promise<void> {
   inapp.cancelPending();
+  // Nor may the next one's answers to a message on screen count for them.
+  shown?.close('expired');
+  shown = null;
+  inapp.releaseActive();
   await inapp.clearAudience();
   // The next person on this browser must not see the previous one's thread.
   await chat.onReset();
@@ -457,7 +460,7 @@ async function clearMessages(): Promise<void> {
 async function personChangedElsewhere(): Promise<void> {
   await clearMessages();
   // A hidden tab asks when it is looked at.
-  if (typeof document !== 'undefined' && document.visibilityState === 'visible') await inapp.refresh();
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') await inapp.load();
 }
 
 /**
@@ -629,6 +632,9 @@ function resolveInAppOptions(
   };
 }
 
+/** The message on screen, or the last one that was. */
+let shown: ViewHandle | null = null;
+
 /**
  * Bridges the rule engine to the DOM layer.
  *
@@ -642,7 +648,7 @@ function makeRenderer(
   return (message) => {
     const eventName = inapp.triggerEventName();
     try {
-      render(message, options, {
+      shown = render(message, options, {
         onImpression: () => void inapp.recordImpression(message, eventName),
         onButton: (button) => {
           void inapp.recordClick(message, button.buttonId);

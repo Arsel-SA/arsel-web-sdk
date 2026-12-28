@@ -1,5 +1,6 @@
 import { withLock } from './lock';
 import { KEYS, anonymousId, get, remove, set, setInstallation, setSecret, setWithPerson, settleRebind, update } from './store';
+import { backoffMs } from './retry';
 import { RESULT, getJson, post } from './transport';
 import type { Result } from './transport';
 import type { WebPushConfig } from './types';
@@ -526,7 +527,10 @@ export async function isSubscribed(): Promise<boolean> {
  */
 export async function registerDevice(): Promise<boolean> {
   const registered = async () => Boolean(await get<string>(KEYS.deviceSecret));
-  return (await registered()) || inTurn(async () => (await registered()) || registerWithoutPush(await anonymousId()));
+  if (await registered()) return true;
+  // An opt-out from before a logout goes before this browser moves to the next person.
+  if (!(await finishRebind())) return false;
+  return inTurn(async () => (await registered()) || registerWithoutPush(await anonymousId()));
 }
 
 async function registerWithoutPush(anon: string | undefined): Promise<boolean> {
@@ -662,7 +666,26 @@ export function rebind(): Promise<void> {
     // An opt-out from before the logout goes first, and the logout waits for it.
     if ((await waitingOptOut())?.leftSince) await optOutInTurn();
     if (!(await waitingOptOut())?.leftSince) await registerAgain(await anonymousId());
+    if (await get<string>(KEYS.rebindPending)) retryRebind();
+    else failedRebinds = 0;
   });
+}
+
+let failedRebinds = 0;
+let rebindTimer: ReturnType<typeof setTimeout> | null = null;
+let whenMoved = (): void => {};
+
+/** Called when a logout got through that had to be sent again. */
+export function onLateRebind(run: () => void): void {
+  whenMoved = run;
+}
+
+/** A tab that stays in view gets no other sign that the server is back. One timer, however many fail. */
+function retryRebind(): void {
+  rebindTimer ??= setTimeout(() => {
+    rebindTimer = null;
+    void finishRebind().then((moved) => moved && whenMoved()).catch(() => {});
+  }, backoffMs((failedRebinds += 1), null));
 }
 
 /**

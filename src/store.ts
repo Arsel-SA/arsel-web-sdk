@@ -237,12 +237,18 @@ export async function externalId(): Promise<string | undefined> {
   return given((await get<string>(KEYS.externalId)) ?? undefined);
 }
 
+const OF_THE_PERSON = [KEYS.externalId, KEYS.email, KEYS.phoneNumber, KEYS.sessionStartedAt, KEYS.inAppBundle];
+
 export const given = (value?: string): string | undefined => (value?.trim() ? value : undefined);
 
-/** Logout. One transaction, so there is never a new identity the server still has to hear of and no note of it. */
+/**
+ * Logout. One transaction, so there is never a new identity the server still has to hear of and no note
+ * of it, nor one that still has the last person's name or messages.
+ */
 export async function rotateAnonymousId(): Promise<string> {
   const minted = crypto.randomUUID();
   await tx(KV_STORE, 'readwrite', (s) => {
+    for (const key of OF_THE_PERSON) s.delete(key);
     s.put(minted, KEYS.rebindPending);
     return s.put(minted, KEYS.anonymousId);
   });
