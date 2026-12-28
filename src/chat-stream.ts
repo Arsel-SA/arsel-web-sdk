@@ -1,6 +1,6 @@
 import { chatPath, deviceHeaders, readDevice } from './chat-device';
 import { paced } from './chat-pacing';
-import { current, isLocal, isRunning, log, mergeLines, publish } from './chat-state';
+import { current, currentPerson, isLocal, isRunning, log, mergeLines, publish } from './chat-state';
 import type { ChatAttachment, ChatConversation, ChatMessage } from './chat-types';
 import { RESULT, getJson, post } from './transport';
 
@@ -57,6 +57,7 @@ export function connectStream(): void {
 }
 
 async function openStream(): Promise<void> {
+  const asked = currentPerson();
   const device = await readDevice();
   if (!device || !current().conversation) return;
   const ticket = await post<{ ticket: string }>(
@@ -66,6 +67,7 @@ async function openStream(): Promise<void> {
     deviceHeaders(device),
     true,
   );
+  if (asked !== currentPerson()) return;
   if (ticket.result !== RESULT.success || !ticket.body?.ticket) {
     // A refused ticket counts like a dropped stream, or the widget would ask
     // for one every two seconds for as long as the page stays open.
@@ -187,6 +189,7 @@ function agentRead(at: string | null): void {
 }
 
 export async function catchUp(): Promise<void> {
+  const asked = currentPerson();
   const device = await readDevice();
   if (!device || !current().conversation) return;
   const last = [...current().messages].reverse().find((m) => !m.pending && !isLocal(m));
@@ -201,7 +204,7 @@ export async function catchUp(): Promise<void> {
     deviceHeaders(device),
     true,
   );
-  if (response.result !== RESULT.success || !response.body) return;
+  if (response.result !== RESULT.success || !response.body || asked !== currentPerson()) return;
   for (const line of response.body.data) receive(line);
 }
 

@@ -134,6 +134,8 @@ export const KEYS = {
   phoneNumber: 'phone_number',
   installationId: 'installation_id',
   deviceSecret: 'device_secret',
+  /** The anonymous id a logout minted, until the server confirms this browser moved to it. */
+  rebindPending: 'rebind_pending',
   vapidKeyVersion: 'vapid_key_version',
   endpoint: 'endpoint',
   subscriptionStatus: 'subscription_status',
@@ -176,8 +178,23 @@ export async function anonymousId(): Promise<string> {
   return minted;
 }
 
+/** Logout. One transaction, so there is never a new identity the server still has to hear of and no note of it. */
 export async function rotateAnonymousId(): Promise<string> {
   const minted = crypto.randomUUID();
-  await set(KEYS.anonymousId, minted);
+  await tx(KV_STORE, 'readwrite', (s) => {
+    s.put(minted, KEYS.rebindPending);
+    return s.put(minted, KEYS.anonymousId);
+  });
   return minted;
+}
+
+/** The server moved this browser to `sent`. A later logout has another id waiting, which stays. */
+export async function confirmRebind(sent: string): Promise<void> {
+  await tx(KV_STORE, 'readwrite', (s) => {
+    const waiting = s.get(KEYS.rebindPending);
+    waiting.addEventListener('success', () => {
+      if (waiting.result === sent) s.delete(KEYS.rebindPending);
+    });
+    return waiting;
+  });
 }

@@ -1,0 +1,282 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+/** Logout, a change of person, and a browser that lost its device secret, through the public functions. */
+
+const BASE_URL = 'https://api.test';
+const REGISTER = '/push/subscriptions';
+
+type Store = typeof import('../src/store');
+type Sdk = typeof import('../src/index');
+type Body = Record<string, unknown>;
+
+let store: Store;
+/** What the server answers; throw to be offline. */
+let respond: (path: string, body: Body, method: string) => unknown;
+let calls: { path: string; body: Body }[];
+
+const json = (status: number, body: unknown = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const offline = () => {
+  throw new TypeError('offline');
+};
+const message = (id: string, delaySeconds = 0) => ({
+  campaignId: id,
+  messageId: id,
+  layout: 'MODAL',
+  content: { headline: id },
+  trigger: { type: 'CUSTOM_EVENT', eventName: 'go' },
+  displayRules: { delaySeconds },
+});
+const bundle = (...ids: string[]) => ({
+  bundleVersion: ids.join() || 'none',
+  ttlSeconds: 900,
+  messages: ids.map((id) => message(id)),
+});
+const wait = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+const sentTo = (part: string) => calls.filter((c) => c.path.includes(part));
+const cached = () => store.get<{ messages: { messageId: string }[] }>(store.KEYS.inAppBundle);
+
+/** A page load: the modules start over, what is stored stays. */
+async function page(config: Body = {}): Promise<Sdk> {
+  vi.resetModules();
+  store = await import('../src/store');
+  const sdk = await import('../src/index');
+  await sdk.init({ clientKey: 'pub_x', baseUrl: BASE_URL, inApp: false, chat: false, ...config });
+  return sdk;
+}
+
+beforeEach(async () => {
+  vi.unstubAllGlobals();
+  vi.resetModules();
+  calls = [];
+  respond = () => json(200);
+  vi.stubGlobal('navigator', { language: 'en' });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init: RequestInit = {}) => {
+      const path = url.slice(BASE_URL.length);
+      const body = init.body ? (JSON.parse(String(init.body)) as Body) : {};
+      calls.push({ path, body });
+      return respond(path, body, init.method ?? 'GET');
+    }),
+  );
+  store = await import('../src/store');
+  for (const key of Object.values(store.KEYS)) await store.remove(key);
+  for (const queue of Object.values(store.QUEUE)) {
+    for (const row of await store.allEvents(queue)) await store.removeEvent(queue, row.id!);
+  }
+  await store.set(store.KEYS.installationId, 'inst');
+  await store.set(store.KEYS.deviceSecret, 'secret');
+});
+
+describe('reset()', () => {
+  it('drops the cached in-app messages before it waits for the network', async () => {
+    respond = (path) => (path.includes('/in-app/bundle') ? json(200, bundle('for-a')) : json(200));
+    const sdk = await page({ inApp: true });
+    expect((await cached())?.messages).toHaveLength(1);
+
+    respond = () => new Promise(() => {});
+    void sdk.reset();
+    await wait();
+
+    expect(await cached()).toBeNull();
+  });
+
+  it('throws away an in-app answer for the previous person that lands afterwards', async () => {
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let gets = 0;
+    respond = async (path) => {
+      if (!path.includes('/in-app/bundle')) return json(200);
+      gets += 1;
+      if (gets > 1) return json(200, bundle('for-b'));
+      await held;
+      return json(200, bundle('for-a'));
+    };
+    void page({ inApp: true });
+    await vi.waitFor(() => expect(gets).toBe(1));
+    const sdk = await import('../src/index');
+    void sdk.Arsel;
+    const inapp = await import('../src/inapp');
+
+    const cleared = inapp.invalidateAudience();
+    await wait();
+    release();
+    await cleared;
+
+    expect((await cached())?.messages.map((m) => m.messageId)).toEqual(['for-b']);
+  });
+
+  it('cancels a delayed in-app message of the previous person', async () => {
+    respond = (path) =>
+      path.includes('/in-app/bundle')
+        ? json(200, { ...bundle(), messages: [message('for-a', 1)] })
+        : json(200);
+    const sdk = await page({ inApp: true });
+    const inapp = await import('../src/inapp');
+    const shown = vi.fn();
+    inapp.setRenderer(shown);
+    await sdk.track('go');
+
+    await sdk.reset();
+    await wait(1_200);
+
+    expect(shown).not.toHaveBeenCalled();
+  });
+
+  it('asks for no in-app messages until the server knows about the logout, and loses no event', async () => {
+    respond = (path) => (path.includes('/in-app/bundle') ? json(200, bundle('for-a')) : json(200));
+    const sdk = await page({ inApp: true });
+    // The registration alone fails: the server still has this browser as the previous person's.
+    respond = (path) => {
+      if (path.endsWith(REGISTER)) return json(500);
+      return path.includes('/in-app/bundle') ? json(200, bundle('for-a')) : json(200);
+    };
+    calls = [];
+    await sdk.reset();
+    await sdk.track('browsed');
+    await vi.waitFor(() => expect(sentTo('/v1/events/send')).not.toHaveLength(0));
+    const inapp = await import('../src/inapp');
+    await inapp.refresh();
+
+    expect(sentTo('/in-app/bundle')).toHaveLength(0);
+    expect(await cached()).toBeNull();
+
+    respond = (path) => (path.includes('/in-app/bundle') ? json(200, bundle('for-b')) : json(200));
+    await inapp.refresh();
+
+    expect((await cached())?.messages.map((m) => m.messageId)).toEqual(['for-b']);
+  });
+
+  it('asks for no chat until the server knows about the logout', async () => {
+    const sdk = await page();
+    respond = offline;
+    await sdk.reset();
+    const { readDevice } = await import('../src/chat-device');
+
+    expect(await readDevice()).toBeNull();
+
+    respond = () => json(200);
+    expect(await readDevice()).toMatchObject({ installationId: 'inst' });
+  });
+
+  it('throws away a chat answer for the previous person that lands afterwards', async () => {
+    await page();
+    const chat = await import('../src/chat');
+    const state = await import('../src/chat-state');
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const config = { online: true, texts: {}, language: 'en' };
+    respond = async (path) => {
+      if (path.endsWith('/chat/config')) return json(200, config);
+      if (!path.endsWith('/chat/sessions')) return json(404);
+      await held;
+      return json(200, { online: true, conversation: { id: 'of-a', status: 'open' }, messages: [] });
+    };
+    const starting = chat.start({ zIndex: 1 } as never, false);
+    await vi.waitFor(() => expect(sentTo('/chat/sessions')).toHaveLength(1));
+
+    await chat.onReset();
+    release();
+    await starting;
+
+    expect(state.current().conversation).toBeNull();
+    chat.stop();
+  });
+
+  it('made offline, reaches the server on the next page load, once', async () => {
+    const sdk = await page();
+    respond = offline;
+    await sdk.reset();
+    respond = () => json(200);
+    calls = [];
+
+    await page();
+    await vi.waitFor(() => expect(sentTo(REGISTER)).toHaveLength(1));
+    await wait();
+    expect(sentTo(REGISTER)[0]!.body.anonymousId).toBe(await store.get(store.KEYS.anonymousId));
+
+    await page();
+    await wait();
+    expect(sentTo(REGISTER)).toHaveLength(1);
+  });
+
+  it('reaches the server when the organization switched web push off since', async () => {
+    await store.set(store.KEYS.endpoint, 'https://push.test/1');
+    await store.set(store.KEYS.vapidKeyVersion, 1);
+    const subscription = { toJSON: () => ({ endpoint: 'https://push.test/1', keys: {} }) };
+    vi.stubGlobal('navigator', {
+      language: 'en',
+      serviceWorker: {
+        addEventListener: () => {},
+        register: async () => ({
+          active: {},
+          pushManager: { getSubscription: async () => subscription },
+        }),
+      },
+    });
+    vi.stubGlobal('PushManager', class {});
+    vi.stubGlobal('Notification', { permission: 'granted' });
+    const sdk = await page({ serviceWorkerPath: '/sw.js' });
+    respond = (path, body) => json(path.endsWith(REGISTER) && body.endpoint ? 404 : 200);
+
+    await sdk.reset();
+
+    expect(await store.get(store.KEYS.rebindPending)).toBeNull();
+    expect(sentTo(REGISTER).at(-1)!.body).not.toHaveProperty('enablementStatus');
+  });
+
+  it('twice in a row, still tells the server about the second one', async () => {
+    const sdk = await page();
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    respond = async (path) => {
+      if (path.endsWith(REGISTER)) await held;
+      return json(200);
+    };
+    const first = sdk.reset();
+    await vi.waitFor(() => expect(sentTo(REGISTER)).toHaveLength(1));
+    const second = sdk.reset();
+    await wait();
+    release();
+    await Promise.all([first, second]);
+    const push = await import('../src/push');
+    expect(await push.finishRebind()).toBe(true);
+
+    const last = sentTo(REGISTER).at(-1)!;
+    expect(last.body.anonymousId).toBe(await store.get(store.KEYS.anonymousId));
+  });
+});
+
+describe('identify() as somebody else', () => {
+  it('without a logout first, forgets the previous person and rotates the anonymous id', async () => {
+    const sdk = await page();
+    respond = offline;
+    await sdk.identify({ externalId: 'A', email: 'a@example.com' });
+    const anonymousOfA = await store.get(store.KEYS.anonymousId);
+
+    await sdk.identify({ externalId: 'B' });
+
+    const rows = await store.allEvents(store.QUEUE.events);
+    const last = JSON.parse(rows.at(-1)!.body) as Body;
+    expect(last).toMatchObject({ event: 'arsel.identify', external_id: 'B' });
+    expect(last).not.toHaveProperty('email');
+    expect(last.anonymous_id).not.toBe(anonymousOfA);
+  });
+
+  it('keeps the anonymous id for the first login and for the same person', async () => {
+    const sdk = await page();
+    const anonymous = await store.get(store.KEYS.anonymousId);
+
+    await sdk.identify({ externalId: 'A' });
+    await sdk.identify({ externalId: 'A', email: 'a@example.com' });
+
+    expect(await store.get(store.KEYS.anonymousId)).toBe(anonymous);
+  });
+});

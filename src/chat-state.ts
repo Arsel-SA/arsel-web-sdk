@@ -13,6 +13,7 @@ let renderer: ((state: ChatState) => void) | null = null;
 const listeners = new Set<Listener>();
 let debug = false;
 let running = false;
+let person = 0;
 
 export function emptyState(): ChatState {
   return {
@@ -42,6 +43,12 @@ export function publish(change: Partial<ChatState>): void {
 /** Logout: the next person on this browser starts from nothing but the widget. */
 export function resetState(): void {
   state = emptyState();
+  person += 1;
+}
+
+/** Changes at logout. An answer asked for under another value is the last person's: throw it away. */
+export function currentPerson(): number {
+  return person;
 }
 
 /** The DOM layer registers itself here; `index.ts` wires it at init. */

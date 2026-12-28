@@ -321,15 +321,18 @@ describe('rebind', () => {
   });
 
   it('never downgrades a push-subscribed browser it cannot read the subscription of', async () => {
-    // Events-only init: no worker to ask. The in-app-only body would report
-    // NOT_DETERMINED and mark a granted device unreachable.
+    // Events-only init: no worker to ask. NOT_DETERMINED would mark a granted device
+    // unreachable, so the browser moves to the new person and says nothing about permission.
     stubBrowser(async () => fakeRegistration());
     const calls = stubApi();
     await seedRegistered('https://push.example/ep-1');
 
     await push.rebind();
 
-    expect(registerBody(calls)).toBeNull();
+    const body = registerBody(calls);
+    expect(body.anonymousId).toBe(await store.anonymousId());
+    expect(body).not.toHaveProperty('enablementStatus');
+    expect(body).not.toHaveProperty('endpoint');
   });
 });
 

@@ -1,3 +1,4 @@
+import { finishRebind } from './push';
 import {
   KEYS,
   QUEUE,
@@ -68,6 +69,8 @@ let active: string | null = null;
 let pendingTimer: ReturnType<typeof setTimeout> | null = null;
 let suppressed = false;
 let refreshPromise: Promise<void> | null = null;
+/** Goes up when the person changes; an answer asked for under an older value is thrown away. */
+let audience = 0;
 let renderer: ((message: InAppMessage) => void) | null = null;
 let debug = false;
 /**
@@ -131,9 +134,17 @@ export function pendingBeaconCount(): Promise<number> {
  * bundle to a newly identified contact shows them another person's message.
  */
 export async function invalidateAudience(): Promise<void> {
+  await clearAudience();
+  // A fetch for the old person may still be out. Joining it would leave the new one without any.
+  await refreshPromise?.catch(() => {});
+  if (started) await refresh(true);
+}
+
+/** The local half of {@link invalidateAudience}: no network, so logout can do it first. */
+export async function clearAudience(): Promise<void> {
+  audience += 1;
   bundle = null;
   await remove(KEYS.inAppBundle);
-  if (started) await refresh(true);
 }
 
 /** Reserved `arsel_iam_sync` push. Inert-but-ready: nothing emits it yet. */
@@ -167,6 +178,9 @@ async function runRefresh(force: boolean): Promise<void> {
     return;
   }
 
+  const asked = audience;
+  // After a logout the server still answers with the previous person's bundle until this lands.
+  if (!(await finishRebind())) return;
   const auth = await readAuth();
   // No secret means registration never completed. Silent by design: an org that
   // has not provisioned push at all is ordinary onboarding, not an error.
@@ -190,6 +204,8 @@ async function runRefresh(force: boolean): Promise<void> {
     delete headers['If-None-Match'];
     response = await fetchBundle(auth.baseUrl, path, headers);
   }
+
+  if (asked !== audience) return;
 
   // Checked BEFORE the result: classify() maps 304 to `permanent`, which would
   // discard the cache on every successful revalidation.

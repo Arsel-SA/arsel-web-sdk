@@ -84,6 +84,8 @@ function attachFlushTriggers(): void {
     window.addEventListener('online', () => {
       void flush().catch(() => {});
       void inapp.flushBeacons().catch(() => {});
+      void push.finishRebind().catch(() => {});
+      void inapp.refresh().catch(() => {});
     });
     // visibilitychange does not fire on a real close, and unload is unreliable
     // on mobile. pagehide is the one the browser actually guarantees.
@@ -236,9 +238,9 @@ export function init(config: ArselConfig): Promise<void> {
     // every other fire-and-forget call here: nothing awaits these, so a
     // rejection would reach the page as one the host cannot intercept.
     void flush().catch(() => {});
-    // Silent: it only acts if the org rotated its keys, and permission is
-    // already granted in that case.
-    void push.reconcile().catch(() => {});
+    // A logout whose request never got through goes first. reconcile() is silent: it only
+    // acts if the org rotated its keys, and permission is already granted in that case.
+    void push.finishRebind().then(push.reconcile).catch(() => {});
     log(`initialized (sdk ${SDK_VERSION})`);
   })();
   return ready;
@@ -352,6 +354,13 @@ export async function identify(identity: ArselIdentity): Promise<void> {
     log('identify() needs at least one of externalId, email or phoneNumber');
     return;
   }
+  // Somebody else logs in without a logout in between: the same as a logout first. Carrying on would
+  // send the previous person's email with the new ID and leave this browser on their contact.
+  const previous = await get<string>(KEYS.externalId);
+  if (externalId && previous && previous !== externalId) {
+    await forgetPerson();
+    void push.rebind().catch(() => {});
+  }
   if (externalId) await set(KEYS.externalId, externalId);
   if (email) await set(KEYS.email, email);
   if (phoneNumber) await set(KEYS.phoneNumber, phoneNumber);
@@ -377,6 +386,15 @@ export async function identify(identity: ArselIdentity): Promise<void> {
 export async function reset(): Promise<void> {
   await ready;
   if (!started()) return;
+  await forgetPerson();
+  // Before the audience refetch, so it is fetched for the new anonymous contact.
+  await push.rebind().catch(() => {});
+  await inapp.invalidateAudience();
+  log('identity reset');
+}
+
+/** Everything about the person that is stored here. No network, so nothing of theirs outlives this call. */
+async function forgetPerson(): Promise<void> {
   await Promise.all([
     remove(KEYS.externalId),
     remove(KEYS.email),
@@ -384,12 +402,10 @@ export async function reset(): Promise<void> {
     remove(KEYS.sessionStartedAt),
   ]);
   await rotateAnonymousId();
-  // Before the audience refetch, so it is fetched for the new anonymous contact.
-  await push.rebind().catch(() => {});
-  await inapp.invalidateAudience();
+  inapp.cancelPending();
+  await inapp.clearAudience();
   // The next person on this browser must not see the previous one's thread.
   await chat.onReset();
-  log('identity reset');
 }
 
 /**

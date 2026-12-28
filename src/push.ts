@@ -1,4 +1,4 @@
-import { KEYS, anonymousId, get, set } from './store';
+import { KEYS, anonymousId, confirmRebind, get, remove, set } from './store';
 import { RESULT, getJson, post } from './transport';
 import type { WebPushConfig } from './types';
 
@@ -268,6 +268,7 @@ async function sendSubscription(
   );
 
   if (response.result !== RESULT.success) return false;
+  await confirmRebind(anon);
 
   // Issued exactly once, on the call that mints it. Losing it strands this
   // browser without a way to authenticate anything ever again.
@@ -442,6 +443,7 @@ async function runRegisterDevice(): Promise<boolean> {
     return false;
   }
   if (response.result !== RESULT.success) return false;
+  await confirmRebind(anon);
 
   // Issued exactly once, on the call that mints it.
   if (response.body?.deviceSecret) {
@@ -455,6 +457,7 @@ function postInAppOnly(
   baseUrl: string,
   installationId: string,
   anon: string,
+  overrides: Record<string, unknown> = {},
 ) {
   return post<{ deviceSecret?: string }>(baseUrl, subscriptionsPath(clientKey), {
     installationId,
@@ -465,6 +468,7 @@ function postInAppOnly(
     enablementStatus: 'NOT_DETERMINED',
     deviceTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     deviceLocale: navigator.language,
+    ...overrides,
   });
 }
 
@@ -484,7 +488,16 @@ async function currentSubscription(): Promise<PushSubscription | null> {
  * without this, a logged-out browser keeps receiving the previous person's
  * pushes and in-app messages.
  */
-export async function rebind(): Promise<void> {
+export function rebind(): Promise<void> {
+  rebindPromise ??= runRebind().finally(() => {
+    rebindPromise = null;
+  });
+  return rebindPromise;
+}
+
+let rebindPromise: Promise<void> | null = null;
+
+async function runRebind(): Promise<void> {
   const [clientKey, baseUrl, installationId, deviceSecret, endpoint, keyVersion] =
     await Promise.all([
       get<string>(KEYS.clientKey),
@@ -495,16 +508,31 @@ export async function rebind(): Promise<void> {
       get<number>(KEYS.vapidKeyVersion),
     ]);
   // Never registered: nothing is bound to anyone yet.
+  if (!installationId) await remove(KEYS.rebindPending);
+  // No secret: registerDevice() still has to run, and binds the current anonymous id itself.
   if (!clientKey || !baseUrl || !installationId || !deviceSecret) return;
 
-  if (!endpoint) {
-    await postInAppOnly(clientKey, baseUrl, installationId, await anonymousId());
-    return;
-  }
+  const anon = await anonymousId();
   // A push-subscribed browser re-sends its real subscription: the in-app-only
   // body reports NOT_DETERMINED, which would mark a granted device unreachable.
-  const subscription = await currentSubscription();
+  const subscription = endpoint ? await currentSubscription() : null;
   if (subscription && keyVersion != null) {
     await sendSubscription(subscription, keyVersion);
+    if (!(await get<string>(KEYS.rebindPending))) return;
   }
+  // Subscribed, but this page has no worker to read it from, or the organization switched web push
+  // off since: move the browser and say nothing about its permission.
+  const response = await postInAppOnly(clientKey, baseUrl, installationId, anon,
+    endpoint ? { enablementStatus: undefined } : {});
+  if (response.result === RESULT.success) await confirmRebind(anon);
+}
+
+/**
+ * True once the server knows about the last logout, finishing it now when it does not. Until then it
+ * still answers this browser with the previous person's messages, so nothing may be asked for.
+ */
+export async function finishRebind(): Promise<boolean> {
+  if (!(await get<string>(KEYS.rebindPending))) return true;
+  await rebind();
+  return !(await get<string>(KEYS.rebindPending));
 }

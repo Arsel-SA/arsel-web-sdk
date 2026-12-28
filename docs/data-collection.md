@@ -14,6 +14,7 @@ another origin, and nothing is readable cross-origin.
 | `base_url` | your API base | `init()` | — |
 | `anonymous_id` | a random UUID naming the person | first `init()` | rotated by `reset()` |
 | `external_id`, `email`, `phone_number` | whatever **you** passed to `identify()` | `identify()` | `reset()` |
+| `rebind_pending` | the new `anonymous_id`, until the server has moved this browser to it | `reset()` | on the server's answer |
 | `installation_id` | a random UUID naming this browser profile | first push subscribe | — |
 | `device_secret` | authenticates engagements | push registration | — |
 | `vapid_key_version`, `endpoint` | push subscription bookkeeping | push subscribe | — |

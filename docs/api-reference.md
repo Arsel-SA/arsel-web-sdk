@@ -130,6 +130,9 @@ identifier is required; a call with none is ignored (logged under `debug`). Emit
 immediately rather than waiting for your next `track()` — the merge is what you asked for, and
 deferring it leaves the two contacts split until something unrelated happens to fire.
 
+An `externalId` other than the stored one is somebody else: the SDK does a [`reset()`](#reset) first,
+so nothing of the previous person is sent or shown under the new one.
+
 See [Identity](identity.md) for merge and conflict rules.
 
 ```js
@@ -148,6 +151,8 @@ Logout. Forgets `externalId`, `email`, `phoneNumber` and the current session, an
 anonymous id** so the next person on this browser doesn't inherit the previous one's history.
 A registered browser is then re-registered under the new id, which moves its push subscription
 off the previous person's contact — without that, they would keep receiving that person's pushes.
+In-app messages and the chat wait until that request has succeeded. Made offline, it is sent when the
+network is back or on the next page load; events are recorded and delivered as usual meanwhile.
 
 **Does not unsubscribe from push** — deliberately. The backend's opt-out is durable and
 non-resurrectable, so calling it on logout would permanently kill push on a shared machine.

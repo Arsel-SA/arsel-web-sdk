@@ -64,6 +64,14 @@ Breaking changes to the public surface wait for a major release, and are listed 
   buttons always wrote white on the organization's colour, so a lime or yellow left them nearly
   blank. They now take the widget's near-black when it reads better, and links, quick replies,
   file links and focus rings use the colour darkened until it reaches 4.5:1 on white (WCAG AA).
+- **A logout could leave the previous person's messages behind.** Made offline, `reset()` never
+  reached the server, so the browser kept getting their pushes, in-app messages and chat. An answer
+  already on its way at logout was kept, and a delayed in-app message still appeared. `reset()` now
+  clears everything stored before it uses the network, is finished on the next page load or when the
+  network is back, and in-app messages and the chat wait until the server has moved the browser.
+- **`identify()` as somebody else kept the previous person's details.** Without a `reset()` in
+  between, their email and phone number were sent with the new `externalId` and the browser stayed on
+  their contact. A different `externalId` now resets first.
 
 ## [1.3.1] — 2026-11-04
 

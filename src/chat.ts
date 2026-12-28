@@ -14,6 +14,7 @@ import { reportProactive } from './chat-reports';
 import { stopReads, watchReads } from './chat-signals';
 import {
   current,
+  currentPerson,
   isRunning,
   log,
   mergeLines,
@@ -373,6 +374,7 @@ async function deliver(
   tapped: ChatMessagePayload | null,
   attachments?: ChatAttachment[],
 ): Promise<boolean> {
+  const asked = currentPerson();
   const opener = openerToSend();
   const response = await post<SendResponse>(
     device.baseUrl,
@@ -389,6 +391,7 @@ async function deliver(
     deviceHeaders(device),
     true,
   );
+  if (asked !== currentPerson()) return false;
   if (response.code === HTTP_CONFLICT) return overQuota(clientMessageId);
   if (response.result !== RESULT.success || !response.body) {
     log(`send failed with ${response.code}`);
@@ -421,6 +424,7 @@ async function deliver(
  * on its own, or the one a scenario asked for, named by `requestId`.
  */
 export async function submitLead(lead: ChatLead, requestId?: string): Promise<boolean> {
+  const asked = currentPerson();
   const device = await ensureDevice();
   if (!device) return false;
   const response = await post<{ identified: boolean }>(
@@ -430,7 +434,7 @@ export async function submitLead(lead: ChatLead, requestId?: string): Promise<bo
     deviceHeaders(device),
     true,
   );
-  if (response.result !== RESULT.success) return false;
+  if (response.result !== RESULT.success || asked !== currentPerson()) return false;
   if (lead.email) await set(KEYS.email, lead.email);
   if (lead.phone) await set(KEYS.phoneNumber, lead.phone);
   publish({ identified: true });
@@ -536,6 +540,7 @@ function overQuota(clientMessageId: string): boolean {
 // ---------------------------------------------------------------------------
 
 async function refreshSession(): Promise<void> {
+  const asked = currentPerson();
   const device = await readDevice();
   if (!device) return;
   const response = await post<SessionResponse>(
@@ -545,7 +550,7 @@ async function refreshSession(): Promise<void> {
     deviceHeaders(device),
     true,
   );
-  if (response.result !== RESULT.success || !response.body) return;
+  if (response.result !== RESULT.success || !response.body || asked !== currentPerson()) return;
   const { online, conversation, messages } = response.body;
   // The proactive message stays shown until the visitor's line takes it to the server.
   const openerKey = pendingOpener;
