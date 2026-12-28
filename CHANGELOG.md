@@ -79,6 +79,8 @@ Breaking changes to the public surface wait for a major release, and are listed 
   none.
 - **Two open tabs could send the same event twice.** Tabs now take turns delivering the queue,
   and a request that gets no answer in 30 seconds is given up and tried again.
+- **An `optOut()` during the first registration was lost.** It answered `false` and the browser stayed
+  subscribed. It now waits for the registration and then takes effect.
 - **`screen()` skipped two checks `track()` makes.** Before `init()` it went ahead of the install
   event, which was then never sent; after a refused `init()` it stored events that could not be
   delivered.

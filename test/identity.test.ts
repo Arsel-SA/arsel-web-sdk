@@ -497,6 +497,28 @@ describe('a request that never gets an answer', () => {
   });
 });
 
+describe('optOut()', () => {
+  it('while the first registration is on its way, waits for it and takes effect', async () => {
+    await store.remove(store.KEYS.installationId);
+    await store.remove(store.KEYS.deviceSecret);
+    await store.set(store.KEYS.clientKey, 'pub_x');
+    await store.set(store.KEYS.baseUrl, BASE_URL);
+    respond = async (path) => {
+      await wait(30);
+      return json(200, path.endsWith(REGISTER) ? { deviceSecret: 's', status: 'ACTIVE' } : {});
+    };
+    const push = await import('../src/push');
+
+    const registering = push.registerDevice();
+    await vi.waitFor(() => expect(sentTo(REGISTER)).toHaveLength(1));
+    const revoked = await push.optOut();
+    await registering;
+
+    expect(revoked).toBe(true);
+    expect(sentTo('/unsubscribe')).toHaveLength(1);
+  });
+});
+
 describe('screen()', () => {
   it('collects nothing after a refused init(), as track()', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});

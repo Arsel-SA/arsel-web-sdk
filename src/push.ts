@@ -228,7 +228,14 @@ export async function subscribe(): Promise<boolean> {
   return sendSubscription(subscription, config.keyVersion);
 }
 
-async function sendSubscription(
+let sending: Promise<boolean> | null = null;
+
+function sendSubscription(subscription: PushSubscription, keyVersion: number): Promise<boolean> {
+  sending = runSendSubscription(subscription, keyVersion);
+  return sending;
+}
+
+async function runSendSubscription(
   subscription: PushSubscription,
   keyVersion: number,
 ): Promise<boolean> {
@@ -292,6 +299,8 @@ async function sendSubscription(
  * Distinct from `reset()`, which never touches push.
  */
 export async function optOut(): Promise<boolean> {
+  // A first registration still on its way would land after this and leave the browser subscribed.
+  if (!(await get<string>(KEYS.deviceSecret))) await Promise.allSettled([registerPromise, sending]);
   const [clientKey, baseUrl, installationId, deviceSecret] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
