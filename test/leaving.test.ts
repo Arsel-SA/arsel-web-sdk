@@ -242,6 +242,23 @@ describe('an opt-out made before a logout counts for the person who made it', ()
   });
 });
 
+it('optOut(), then reset(), with the secret lost and the server down: it stops asking', async () => {
+  await store.remove(store.KEYS.deviceSecret);
+  const { sdk, ready } = await page();
+  await ready;
+  calls = [];
+  const online = respond;
+  respond = (path, body) => (path.endsWith(REGISTER) ? json(503) : online(path, body));
+  void sdk.optOut();
+  void sdk.reset();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const asked = sentTo(REGISTER).length;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  expect(asked).toBeGreaterThan(0);
+  expect(sentTo(REGISTER)).toHaveLength(asked);
+});
+
 it('optOut(), then promptForPush(), neither awaited: the later one counts', async () => {
   await store.remove(store.KEYS.deviceSecret);
   await store.remove(store.KEYS.endpoint);

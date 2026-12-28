@@ -574,6 +574,8 @@ async function registerWithoutPush(anon: string | undefined): Promise<boolean> {
 /** After every registration. True when it reached the server. */
 async function settled(anon: string | undefined, result: Result): Promise<boolean> {
   const reached = result === RESULT.success;
+  // Without an id it moved nobody, so it neither finishes a logout nor was overtaken by one.
+  if (anon === undefined) return reached;
   // Not awaited: a turn must not wait for another.
   if (await settleRebind(anon, reached)) void rebind().catch(() => {});
   return reached;
