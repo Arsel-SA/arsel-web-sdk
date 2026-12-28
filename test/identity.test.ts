@@ -347,3 +347,26 @@ describe('a browser without its device secret', () => {
     expect(await store.get(store.KEYS.deviceSecret)).not.toBeNull();
   });
 });
+
+describe('two tabs', () => {
+  it('send a queued event once', async () => {
+    // As navigator.locks: one holder at a time, across tabs.
+    let tail: Promise<unknown> = Promise.resolve();
+    const request = (_name: string, run: () => Promise<unknown>) => (tail = tail.then(run, run));
+    vi.stubGlobal('navigator', { language: 'en', locks: { request } });
+    await store.set(store.KEYS.clientKey, 'pub_x');
+    await store.set(store.KEYS.baseUrl, BASE_URL);
+    respond = async () => {
+      await wait(20);
+      return json(202);
+    };
+    const one = await import('../src/events');
+    vi.resetModules();
+    const two = await import('../src/events');
+    await store.addEvent(store.QUEUE.events, '{"event":"a"}', 'k1');
+
+    await Promise.all([one.flush(), two.flush()]);
+
+    expect(sentTo('/v1/events/send')).toHaveLength(1);
+  });
+});

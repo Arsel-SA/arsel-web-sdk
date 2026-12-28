@@ -185,10 +185,16 @@ function scheduleRetry(retryAfterMs: number | null): void {
  */
 export function flush(): Promise<void> {
   if (inFlight) return inFlight;
-  inFlight = drain().finally(() => {
+  inFlight = oneTabAtATime(drain).finally(() => {
     inFlight = null;
   });
   return inFlight;
+}
+
+/** The queue is shared by every tab. Without the lock two tabs read the same rows and both send them. */
+async function oneTabAtATime(run: () => Promise<void>): Promise<void> {
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  await (locks ? locks.request('arsel_events', run) : run());
 }
 
 /**
