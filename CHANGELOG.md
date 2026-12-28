@@ -68,7 +68,8 @@ Breaking changes to the public surface wait for a major release, and are listed 
   reached the server, so the browser kept getting their pushes, in-app messages and chat. An answer
   already on its way at logout was kept, and a delayed in-app message still appeared. `reset()` now
   clears everything stored before it uses the network, is finished on the next page load or when the
-  network is back, and in-app messages and the chat wait until the server has moved the browser.
+  network is back, and in-app messages and the chat wait until the server has moved the browser. Other
+  open tabs drop them too: at once, or when next looked at in a browser without `BroadcastChannel`.
 - **`identify()` as somebody else kept the previous person's details.** Without a `reset()` in
   between, their email and phone number were sent with the new `externalId` and the browser stayed on
   their contact. A different `externalId` now resets first. Calls apply in the order they are made, so

@@ -413,6 +413,56 @@ describe('calls made without waiting for each other', () => {
   });
 });
 
+describe('another tab', () => {
+  /** A second page over the same storage. The first keeps its own modules. */
+  async function twoTabs(): Promise<{ inapp: typeof import('../src/inapp'); state: typeof import('../src/chat-state'); other: Sdk }> {
+    await page({ inApp: true });
+    const inapp = await import('../src/inapp');
+    const state = await import('../src/chat-state');
+    state.publish({ config: { online: true } as never, messages: [{ id: 'of-a' }] as never });
+    return { inapp, state, other: await page({ inApp: true }) };
+  }
+  const forA = (path: string) => (path.includes('/in-app/bundle') ? json(200, bundle('for-a')) : json(200));
+
+  it.each([
+    ['logs out', (sdk: Sdk) => sdk.reset()],
+    ['logs somebody else in', (sdk: Sdk) => sdk.identify({ externalId: 'B' })],
+  ])('that %s takes the last person\'s messages and chat away here', async (_, change) => {
+    respond = forA;
+    await store.set(store.KEYS.externalId, 'A');
+    const { inapp, state, other } = await twoTabs();
+    expect(inapp.pick(Date.now(), 'CUSTOM_EVENT', 'go', {})?.messageId).toBe('for-a');
+    expect(state.current().messages).toHaveLength(1);
+    respond = offline;
+
+    await change(other);
+
+    await vi.waitFor(() => {
+      expect(inapp.snapshot().messages).toBe(0);
+      expect(state.current().messages).toHaveLength(0);
+    });
+  });
+
+  it('is noticed when this one is looked at again, where BroadcastChannel is missing', async () => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    vi.stubGlobal('document', page);
+    vi.stubGlobal('window', new EventTarget());
+    respond = forA;
+    const { inapp, state, other } = await twoTabs();
+    respond = offline;
+    await other.reset();
+    expect(inapp.snapshot().messages).toBe(1);
+
+    page.dispatchEvent(new Event('visibilitychange'));
+
+    await vi.waitFor(() => {
+      expect(inapp.snapshot().messages).toBe(0);
+      expect(state.current().messages).toHaveLength(0);
+    });
+  });
+});
+
 describe('screen()', () => {
   it('collects nothing after a refused init(), as track()', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});

@@ -14,6 +14,7 @@ import { render } from './inapp-view';
 import { hasDeviceIdentity, reportInstall } from './install';
 import * as push from './push';
 import * as session from './session';
+import * as tabs from './tabs';
 import {
   KEYS,
   QUEUE,
@@ -218,6 +219,7 @@ export function init(config: ArselConfig): Promise<void> {
     if (config.serviceWorker === 'external') push.useExternal();
     else if (config.serviceWorkerPath) await push.register(config.serviceWorkerPath);
 
+    await tabs.watch(personChangedElsewhere);
     const inAppOptions = resolveInAppOptions(config.inApp);
     session.attach(inAppOptions ? inapp.onSessionOpen : undefined);
     attachFlushTriggers();
@@ -425,11 +427,23 @@ async function forgetPerson(): Promise<void> {
     remove(KEYS.phoneNumber),
     remove(KEYS.sessionStartedAt),
   ]);
-  await rotateAnonymousId();
+  tabs.announce(await rotateAnonymousId());
+  await clearMessages();
+}
+
+/** What this tab holds of the last person's messages. */
+async function clearMessages(): Promise<void> {
   inapp.cancelPending();
   await inapp.clearAudience();
   // The next person on this browser must not see the previous one's thread.
   await chat.onReset();
+}
+
+/** Another tab logged out or signed somebody else in. */
+async function personChangedElsewhere(): Promise<void> {
+  await clearMessages();
+  // A hidden tab asks when it is looked at.
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') await inapp.refresh();
 }
 
 /**
