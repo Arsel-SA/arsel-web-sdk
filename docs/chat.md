@@ -104,8 +104,8 @@ returning visitor sees their conversation and the team's replies land in it.
 
 A visitor who gives an email or phone in the form, or whom your site identifies with
 [`identify()`](identity.md), becomes that contact: the conversation and its history move to the
-contact, and show on their page in the dashboard. `reset()` closes the thread for the next person
-on the browser.
+contact, and show on their page in the dashboard. `reset()`, and `identify()` with another
+`externalId`, close the thread for the next person on the browser.
 
 ## Opening the chat from your own button
 

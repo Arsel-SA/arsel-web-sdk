@@ -7,7 +7,7 @@ How a browser becomes a person, and what happens to the history it built before 
 | | Names | Rotated by `reset()` | Use it as |
 | --- | --- | --- | --- |
 | `anonymousId` | the **person** using this browser | **yes** | the pre-login identity |
-| `installationId` | the **browser profile** | no | a push destination |
+| `installationId` | the **browser profile** | no, but it can change: see below | a push destination |
 
 They look interchangeable and are not. The installation id survives logout on purpose — it is still
 the same browser, and its push subscription is still valid. If you used it as a user identifier, the
@@ -16,6 +16,9 @@ notifications. Every "why did my colleague get my order confirmation" bug is thi
 
 The SDK keeps them apart so you don't have to think about it: `reset()` rotates the anonymous id and
 leaves the installation subscribed.
+
+The installation id changes when the browser lost its device secret or the server refuses it. If you store
+it on your server, send it again on each visit.
 
 ## Anonymous first
 
@@ -42,7 +45,8 @@ Arsel.identify({ email: 'sara@example.com' });
 Arsel.identify({ externalId: 'user_10294', email: 'sara@example.com' });
 ```
 
-Call it **once per login**, not per event. The identifiers are stored and ride every later event
+Call it **once per login**, not per event. An `externalId` other than the stored one is somebody else, so
+the SDK does a [`reset()`](#reset) first. The identifiers are stored and ride every later event
 automatically. They are validated at the door: `phoneNumber` must be E.164 (`+966501234567`) and
 `email` must look like an email address — an invalid value is rejected with a `console.error` and
 not stored, because a stored bad identifier would get every subsequent event rejected.
@@ -132,7 +136,8 @@ On logout. It:
 
 - forgets `externalId`, `email`, `phoneNumber`
 - **rotates the anonymous id**, so the next person's events do not attach to the last person's contact
-- forgets the current session, so the next visitor opens a new one
+- forgets the current session, without an `arsel.session_end`, so the next visitor opens a new one
+- closes an in-app message on screen, without reporting a dismissal
 - re-registers a registered browser under the new anonymous id, so its push subscription stops
   receiving the previous person's notifications
 
@@ -161,4 +166,4 @@ linking before that: two anonymous browsers are two people until one of them say
 | `reset()` on page unload | A fresh identity on every visit; every returning visitor looks new. |
 | Using `installationId` as the user id | Shared-device history and notification leaks. |
 | Identifying with your old vendor's id | You inherit a key you can't join on and can't re-assert. |
-| Never calling `reset()` | On shared machines, one contact accumulates several people. |
+| Never calling `reset()` | After a logout, the browser stays with the last person until somebody else logs in. |

@@ -51,6 +51,15 @@ describe('post', () => {
     expect(headers['Content-Type']).toBe('application/json');
   });
 
+  it('asks for keepalive only where the browser takes it: up to 64 KiB, in bytes', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'));
+    vi.stubGlobal('fetch', fetchMock);
+    for (const text of ['x'.repeat(40_000), 'ع'.repeat(33_000)]) {
+      await post('https://api.example.com', '/v1/x', { text });
+    }
+    expect(fetchMock.mock.calls.map(([, init]) => init.keepalive)).toEqual([true, false]);
+  });
+
   it('a network failure is retryable with no status code', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
 

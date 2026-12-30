@@ -7,6 +7,28 @@ Breaking changes to the public surface wait for a major release, and are listed 
 
 ## [Unreleased]
 
+### Behaviour changes
+
+No public function changed, so existing code builds as it is.
+
+- **`identify()` with a different `externalId` does a `reset()` first:** a new anonymous ID, and the stored
+  email and phone number are dropped. The open session ends without an `arsel.session_end`.
+  *To upgrade:* pass the email and phone number again if they still apply.
+- **`reset()` and a change of person close an in-app message on screen,** without a reported dismissal.
+  Clicks and form answers of the last person that were not sent yet are dropped.
+- **The anonymous ID changes once after the update** in browsers where somebody is logged in.
+  *To upgrade:* read it with `getAnonymousId()`, do not store it.
+- **More `arsel.identify` events:** the SDK sends one itself after it registers a browser whose person is
+  known, so also once after the update. *To upgrade:* do not count logins by this event.
+- **In-app messages and the chat wait until the server confirms the browser** after the update, a `reset()`
+  or a change of person. Without a connection they show once the network is back. Both are loaded again a
+  few seconds after a login with a new `externalId`; until then a message shown when the site opens waits.
+- **A browser where nobody is logged in registers again at the first login after the update.**
+- **The installation ID can change,** when the browser needs a new device secret. It asks for one at most
+  once an hour. *To upgrade:* if you store
+  it on your server, send `(await Arsel.diagnostics()).installationId` again on each visit.
+- **A blank `externalId` counts as not given.** *To upgrade:* call `reset()` to log somebody out.
+
 ### Added
 
 - **Website chat.** The chat widget an organization switches on under Chat → Widget in the
@@ -64,6 +86,17 @@ Breaking changes to the public surface wait for a major release, and are listed 
   buttons always wrote white on the organization's colour, so a lime or yellow left them nearly
   blank. They now take the widget's near-black when it reads better, and links, quick replies,
   file links and focus rings use the colour darkened until it reaches 4.5:1 on white (WCAG AA).
+- **Signing in as somebody else without a `reset()` left the browser with the previous person.** It now
+  changes with the login. Browsers already in that state are corrected once after the update, without a
+  new login.
+- **A `reset()` made offline never reached the server.** It is now finished when the network is back or on
+  the next page load. Answers still on their way for the previous person are thrown away.
+- **A browser whose device secret was lost or refused stayed without in-app messages and chat.** It now
+  registers again, at most once an hour, unless it opted out of push and has no push subscription left.
+- **`identify()` and `reset()` apply in the order they are called,** so a `track()` right after one needs no
+  `await` in between.
+- **A batch of events over 64 KiB blocked the queue.** Browsers refuse `keepalive` requests of that size, so
+  it is sent without.
 
 ## [1.3.1] — 2026-11-04
 

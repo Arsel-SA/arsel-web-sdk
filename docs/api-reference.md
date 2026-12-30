@@ -130,6 +130,15 @@ identifier is required; a call with none is ignored (logged under `debug`). Emit
 immediately rather than waiting for your next `track()` — the merge is what you asked for, and
 deferring it leaves the two contacts split until something unrelated happens to fire.
 
+An `externalId` other than the stored one is somebody else: the SDK does a [`reset()`](#reset) first,
+so nothing of the previous person is sent or shown under the new one.
+
+The SDK also sends `arsel.identify` itself after it registers a browser whose person is known. In-app
+messages and the chat are loaded again a few seconds after a login with a new `externalId`.
+
+The promise resolves once the browser is registered for a new person, or that attempt failed, which can take
+a minute on a hanging connection. The person is stored right away, so you don't have to await it.
+
 See [Identity](identity.md) for merge and conflict rules.
 
 ```js
@@ -148,6 +157,10 @@ Logout. Forgets `externalId`, `email`, `phoneNumber` and the current session, an
 anonymous id** so the next person on this browser doesn't inherit the previous one's history.
 A registered browser is then re-registered under the new id, which moves its push subscription
 off the previous person's contact — without that, they would keep receiving that person's pushes.
+In-app messages and the chat wait until that request has succeeded. Made offline, it is sent when the
+network is back or on the next page load; events are recorded as usual meanwhile. An in-app message on
+screen closes without a reported dismissal, clicks and form answers not sent yet are dropped, and no
+`arsel.session_end` is sent. The promise waits for that request like [`identify()`](#identifyidentity) does.
 
 **Does not unsubscribe from push** — deliberately. The backend's opt-out is durable and
 non-resurrectable, so calling it on logout would permanently kill push on a shared machine.
@@ -214,7 +227,8 @@ without doing anything on a page where the organization shows no widget, or befo
 getAnonymousId(): Promise<string>
 ```
 
-The identity events carry before login. Rotated by `reset()`. Useful for correlating a browser
+The identity events carry before login. Changed by `reset()`, by `identify()` with another `externalId`, and
+once after an update. Useful for correlating a browser
 session with your own server-side logs.
 
 Not a user identifier — see [Identity](identity.md#the-two-ids-and-why-they-are-not-one-id).

@@ -73,6 +73,8 @@ async function record(path: string, code: number): Promise<void> {
   }
 }
 
+const KEEPALIVE_MAX_BYTES = 60 * 1024;
+
 export async function post<T = unknown>(
   baseUrl: string,
   path: string,
@@ -81,15 +83,17 @@ export async function post<T = unknown>(
   authenticated = false,
 ): Promise<Response<T>> {
   let response: globalThis.Response;
+  const payload = JSON.stringify(body);
   try {
     response = await fetch(baseUrl + path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...SDK_HEADER, ...headers },
-      body: JSON.stringify(body),
+      body: payload,
       // The SDK never relies on cookies, and sending them would attach a
       // first-party session to a cross-origin call for no reason.
       credentials: 'omit',
-      keepalive: true,
+      // Browsers refuse a larger one, which would block the queue for good.
+      keepalive: new TextEncoder().encode(payload).length <= KEEPALIVE_MAX_BYTES,
     });
   } catch {
     await record(path, CODE_NO_RESPONSE);
@@ -124,7 +128,7 @@ export async function postForm<T = unknown>(
   return settled<T>(path, response, authenticated);
 }
 
-function noResponse<T>(): Response<T> {
+export function noResponse<T>(): Response<T> {
   return {
     result: RESULT.retryable,
     code: CODE_NO_RESPONSE,

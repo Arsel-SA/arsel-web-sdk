@@ -27,7 +27,8 @@ The model is *import, then cut over*. There is no period where both SDKs run sid
 
 **`getCleverTapID()` is not `getAnonymousId()`.** CleverTap's ID identifies the *browser*; ours
 identifies the *person* and is rotated by `reset()`. The nearest equivalent to CleverTap's ID is our
-`installationId` (in `diagnostics()`), which names the browser profile and survives logout. If you
+`installationId` (in `diagnostics()`), which names the browser profile and survives logout, but can change when the
+browser needs a new device secret. If you
 were using the CleverTap ID as a user key, stop — see [Identity](identity.md).
 
 **There is no `Charged` event.** CleverTap has a special-cased purchase event with an `Items` array.
@@ -76,8 +77,8 @@ Arsel resolves the identifiers against existing contacts and may **merge** — t
 [Identity](identity.md#what-happens-on-a-merge), and ambiguous cases are refused and logged rather
 than guessed at.
 
-Practical consequence: call `reset()` on logout. Without it, the next login can assert a second
-identity while the first is still stored.
+Practical consequence: call `reset()` on logout. Without it, the browser stays with the last
+person until somebody else logs in; `identify()` with another `externalId` then does the reset itself.
 
 ### Event and property naming
 

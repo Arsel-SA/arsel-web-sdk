@@ -12,15 +12,22 @@ another origin, and nothing is readable cross-origin.
 | --- | --- | --- | --- |
 | `client_key` | your publishable `pub_…` key | `init()` | — |
 | `base_url` | your API base | `init()` | — |
-| `anonymous_id` | a random UUID naming the person | first `init()` | rotated by `reset()` |
-| `external_id`, `email`, `phone_number` | whatever **you** passed to `identify()` | `identify()` | `reset()` |
-| `installation_id` | a random UUID naming this browser profile | first push subscribe | — |
-| `device_secret` | authenticates engagements | push registration | — |
+| `anonymous_id` | a random UUID naming the person | first `init()` | rotated by `reset()`, a change of person, and once after an update |
+| `external_id`, `email`, `phone_number` | whatever **you** passed to `identify()` | `identify()` | `reset()`, a change of person |
+| `rebind_pending`, `rebind_identity` | a changed `anonymous_id` the server has not confirmed yet | `reset()`, a change of person, an update | on the server's answer |
+| `rebind_at_login` | the `anonymous_id` to register again with at the next login | an update with nobody logged in | that login, `reset()` |
+| `identity_owed` | that an `arsel.identify` has to follow a registration | a registration | when queued |
+| `reload_after` | the queued event after which in-app messages and the chat are loaded again | a login with a new `externalId`, a registration | when both were loaded |
+| `identity_repaired` | that what an earlier version stored was looked at | first `init()` | — |
+| `installation_id` | a random UUID naming this browser profile | first registration | replaced with a new device secret |
+| `renewing` | a new `installation_id` the server has not answered for yet | a lost or refused secret | on the server's answer |
+| `renewed_at` | when the browser last asked for a new device secret | a lost or refused secret | — |
+| `device_secret` | authenticates engagements, in-app messages and the chat | registration | replaced when the server refuses it |
 | `vapid_key_version`, `endpoint` | push subscription bookkeeping | push subscribe | — |
 | `install_reported` | that `arsel.app_installed` has been emitted | first `init()` | — |
-| `session_started_at`, `backgrounded_at` | session boundaries | visibility changes | `reset()` |
+| `session_started_at`, `backgrounded_at` | session boundaries | visibility changes | `reset()`, a change of person |
 | `last_response_*` | diagnostics: status code, path, timestamp | every request | — |
-| `chat_config` | the chat widget's config, cached for five minutes | chat on page load | `reset()` |
+| `chat_config` | the chat widget's config, cached for five minutes | chat on page load | `reset()`, a change of person |
 | `chat_proactive` | when this browser last showed each proactive chat message | a proactive message | — |
 | *events store* | queued events not yet delivered | `track()` | on delivery |
 
