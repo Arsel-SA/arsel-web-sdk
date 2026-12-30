@@ -89,7 +89,7 @@ The SDK emits these itself. Your `track()` cannot create or overwrite them.
 | `arsel.app_installed` | the first time the SDK ever runs in this browser profile | `sdk_version`, `platform` |
 | `arsel.session_start` | a visit begins, or resumes after 30+ minutes away | — |
 | `arsel.session_end` | discovered on the **next** visit, backdated to when the page went away | `duration_seconds` |
-| `arsel.identify` | `identify()` supplied at least one identifier | — |
+| `arsel.identify` | `identify()` supplied at least one identifier, or the SDK registered a browser whose person is known | — |
 | `arsel.screen_view` | `screen()` was called | `screen_name`, plus whatever you passed |
 
 ## Installs
@@ -142,12 +142,12 @@ The queue drains oldest-first, in batches of up to **50 events per request**, an
 - **discards permanent failures** rather than wedging everything behind them — and when a dropped
   request carried identifiers, it logs the response body with `console.error` so the cause is
   visible instead of silently losing events;
-- **dedupes retries**: a request that got no answer, also because the page was left, is sent again with
-  the same events and the same `Idempotency-Key`. The backend recognises the key for 24 hours; a request
-  that arrived and is repeated later than that is counted twice;
+- **dedupes retries**: every event gets a persisted idempotency key at enqueue, every request an
+  `Idempotency-Key` derived from its members, so a request that landed but timed out on the way
+  back is deduplicated by the backend (24-hour window) instead of double-counted;
 - **re-reads after each pass**, so anything enqueued while it was on the network goes out in the
   same drain;
-- **runs one drain at a time**, across tabs too. Concurrent drains would send every event twice.
+- **runs one drain at a time**. Concurrent drains would send every event twice.
 
 ### Retry policy
 
@@ -176,8 +176,7 @@ that is pushing back. One delivered batch clears the gate.
 await Arsel.flushNow();
 ```
 
-Waits for the queue to empty, or to hit a retryable failure. It can also return with events still
-queued when another tab holds the queue for more than ten seconds; they go out once that tab is done. Useful before a redirect to an
+Waits for the queue to actually empty (or hit a retryable failure). Useful before a redirect to an
 external payment page, and in tests. Not needed in normal operation.
 
 ## Limits

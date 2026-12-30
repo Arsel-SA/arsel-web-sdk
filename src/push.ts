@@ -1,29 +1,26 @@
-import { withLock } from './lock';
-import { KEYS, anonymousId, get, remove, set, setInstallation, setSecret, setWithPerson, settleRebind, update } from './store';
+import { EVENT_IDENTIFY, enqueue, flush } from './events';
 import { backoffMs } from './retry';
-import { RESULT, getJson, post } from './transport';
-import type { Result } from './transport';
+import {
+  KEYS,
+  QUEUE,
+  allEvents,
+  anonymousId,
+  claimRenewal,
+  externalId,
+  get,
+  remove,
+  set,
+  setInstallation,
+  setSecret,
+  settleRebind,
+  settleReload,
+} from './store';
+import { RESULT, getJson, noResponse, post } from './transport';
+import type { Response } from './transport';
 import type { WebPushConfig } from './types';
 
 /** `contact_push_subscriptions.status` for a device the backend will not send to. */
 const SUBSCRIPTION_REVOKED = 'REVOKED';
-
-/**
- * Whatever tells the server who this browser belongs to, or whether it may be sent to, one after the
- * other and in one tab at a time. Two at once, and an answer for the last person can land after the
- * logout. Each reads the person when its turn comes, so the last one sent is the last one named.
- *
- * Everything awaited in a turn has a time limit, or one of them would stop the rest, and so has the
- * wait for the other tabs. When that runs out two tabs may send at once; {@link settled} then puts a
- * logout right that was overtaken. A turn must not wait for another.
- */
-function inTurn<T>(run: () => Promise<T>): Promise<T> {
-  const turn = lastTurn.then(() => withLock('arsel_device', run));
-  lastTurn = turn.catch(() => {});
-  return turn;
-}
-
-let lastTurn: Promise<unknown> = Promise.resolve();
 
 /**
  * VAPID keys arrive base64url; `applicationServerKey` wants raw bytes.
@@ -58,8 +55,6 @@ function subscriptionsPath(clientKey: string): string {
 }
 
 const ACTIVATION_TIMEOUT_MS = 10_000;
-/** What the browser itself may take to answer, its push service included. */
-const BROWSER_TIMEOUT_MS = 30_000;
 
 /**
  * How this page gets a service worker, decided once by `init()`:
@@ -141,13 +136,12 @@ function withTimeout<T>(
   timeoutMs: number,
   message: string,
 ): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
   return Promise.race([
     promise,
     new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      setTimeout(() => reject(new Error(message)), timeoutMs);
     }),
-  ]).finally(() => clearTimeout(timer));
+  ]);
 }
 
 async function activeRegistration(
@@ -204,13 +198,12 @@ async function trySubscribe(
   vapidPublicKey: string,
 ): Promise<PushSubscription | null> {
   try {
-    const subscribing = registration.pushManager.subscribe({
+    return await registration.pushManager.subscribe({
       // Non-negotiable: the Push API only accepts a userVisibleOnly subscription
       // in Chrome, and silent push is what the restriction exists to prevent.
       userVisibleOnly: true,
       applicationServerKey: decodeBase64Url(vapidPublicKey),
     });
-    return await withTimeout(subscribing, BROWSER_TIMEOUT_MS, 'the browser did not answer');
   } catch (error) {
     console.error(
       `[arsel] push subscribe failed: ${error instanceof Error ? error.message : error}`,
@@ -225,41 +218,8 @@ async function trySubscribe(
  * Only ever called from a user gesture path — `subscribe()` triggers the
  * permission prompt, and a prompt fired on page load is what gets an origin
  * permanently blocked in Chrome's abusive-notification heuristics.
- *
- * `asked`: {@link lastOptOut} when the user asked for it. An opt-out made since, in any tab, is the
- * later word. One from before that never reached the server is taken back.
  */
-export async function subscribe(asked?: string | null): Promise<boolean> {
-  const before = asked === undefined ? await lastOptOut() : asked;
-  return inTurn(async () => {
-    const wish = await update<OptOut>(KEYS.optOut, (last) =>
-      last && last.id === before && last.state !== 'sent' ? { ...last, state: 'withdrawn' } : last);
-    return (wish?.id ?? null) === before && runSubscribe();
-  });
-}
-
-interface OptOut {
-  id: string;
-  /** Anonymous id of who asked. An opt-out changes the contact this browser is on when it arrives. */
-  person: string;
-  /**
-   * - `pending`: the server still has to hear of it.
-   * - `held`: nothing was registered, so there is nothing to tell it. Nothing may subscribe this
-   *   browser on its own.
-   * - `withdrawn`: the user asked for push afterwards.
-   */
-  state: 'pending' | 'held' | 'sent' | 'withdrawn';
-}
-
-/** The opt-out the server still has to hear of, and whether its person has left since. */
-async function waitingOptOut(): Promise<(OptOut & { leftSince: boolean }) | null> {
-  const wish = await get<OptOut>(KEYS.optOut);
-  return wish?.state === 'pending' ? { ...wish, leftSince: wish.person !== (await anonymousId()) } : null;
-}
-
-export const lastOptOut = async (): Promise<string | null> => (await get<OptOut>(KEYS.optOut))?.id ?? null;
-
-async function runSubscribe(): Promise<boolean> {
+export async function subscribe(): Promise<boolean> {
   const [clientKey, baseUrl] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
@@ -282,72 +242,12 @@ async function runSubscribe(): Promise<boolean> {
   const subscription = await trySubscribe(registration, config.vapidPublicKey);
   if (!subscription) return false;
 
-  return sendSubscription(subscription, config.keyVersion, await anonymousId());
-}
-
-async function sendSubscription(
-  subscription: PushSubscription,
-  keyVersion: number,
-  anon: string | undefined,
-): Promise<boolean> {
-  const [clientKey, baseUrl] = await Promise.all([
-    get<string>(KEYS.clientKey),
-    get<string>(KEYS.baseUrl),
-  ]);
-  if (!clientKey || !baseUrl) return false;
-
-  let installationId = await get<string>(KEYS.installationId);
-  if (!installationId) {
-    installationId = crypto.randomUUID();
-    await set(KEYS.installationId, installationId);
-  }
-
-  // Before it is sent: when the answer is lost, this is what says that the server may be sending here.
-  const json = subscription.toJSON();
-  await set(KEYS.endpoint, json.endpoint ?? null);
-  const statusBefore = await get<string>(KEYS.subscriptionStatus);
-
-  // Posted VERBATIM. Reshaping this object is exactly where an SDK drops the
-  // `auth` secret, and every send then fails encryption with no obvious cause.
-  const response = await post<{ deviceSecret?: string; status?: string }>(
-    baseUrl,
-    subscriptionsPath(clientKey),
-    {
-      installationId,
-      platform: 'web',
-      endpoint: json.endpoint,
-      keys: json.keys,
-      // The same id the events API sends — it is what binds this subscription
-      // to the contact the browser's events resolve to.
-      anonymousId: anon,
-      enablementStatus:
-        Notification.permission === 'granted' ? 'AUTHORIZED' : 'DENIED',
-      deviceTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      deviceLocale: navigator.language,
-    },
-  );
-
-  if (!(await settled(anon, response.result))) return false;
-
-  if (response.body?.deviceSecret) {
-    await setSecret(installationId, response.body.deviceSecret);
-  } else if (!(await get<string>(KEYS.deviceSecret))) {
-    await renewInstallation(clientKey, baseUrl, anon, subscription);
-  }
-  await set(KEYS.vapidKeyVersion, keyVersion);
-
+  await serverWait();
+  const { result, body } = await inTurn(() => registerBrowser(subscription, config.keyVersion));
   // A durable opt-out answers 200 and leaves the row REVOKED — registering does
   // not undo one, by design. Reporting that as success is how an app ends up
   // showing "notifications on" to someone who will never receive another push.
-  // An opt-out does not wait for this answer, and one made meanwhile is newer than it.
-  const status = await update<string>(KEYS.subscriptionStatus, (now) =>
-    now === SUBSCRIPTION_REVOKED && statusBefore !== SUBSCRIPTION_REVOKED ? now : (response.body?.status ?? null));
-  return status !== SUBSCRIPTION_REVOKED;
-}
-
-/** The user said no. Written down before anything is waited for, so closing the page does not lose it. */
-export function noteOptOut(): Promise<unknown> {
-  return setWithPerson(KEYS.optOut, (person): OptOut => ({ id: crypto.randomUUID(), person, state: 'pending' }));
+  return result === RESULT.success && body?.status !== SUBSCRIPTION_REVOKED;
 }
 
 /**
@@ -356,55 +256,17 @@ export function noteOptOut(): Promise<unknown> {
  * Distinct from `reset()`, which never touches push.
  */
 export async function optOut(): Promise<boolean> {
-  await noteOptOut();
-  return finishOptOut();
-}
-
-/**
- * Tells the server about an opt-out it has not heard of. True once it knows.
- *
- * Without a logout to finish, it does not wait for what is on its way: a registration that lands later
- * does not undo a revocation, and the page may be about to close.
- */
-export async function finishOptOut(): Promise<boolean> {
-  const wish = await waitingOptOut();
-  if (wish && (await get<string>(KEYS.deviceSecret)) && !(await get<string>(KEYS.rebindPending))) {
-    const sending = sendOptOut(wish);
-    // What is asked for next still comes after it.
-    lastTurn = Promise.all([lastTurn, sending]).catch(() => {});
-    return sending;
-  }
-  if (wish) await inTurn(optOutInTurn);
-  return (await get<OptOut>(KEYS.optOut))?.state === 'sent';
-}
-
-/** Before a logout that came after it, and after one that came before it. */
-async function optOutInTurn(): Promise<void> {
-  const wish = await waitingOptOut();
-  if (!wish) return;
-  const ready = async () =>
-    (await get<string>(KEYS.deviceSecret)) && (wish.leftSince || !(await get<string>(KEYS.rebindPending)));
-  if (!(await ready())) {
-    const [secret, endpoint] = await Promise.all([get<string>(KEYS.deviceSecret), get<string>(KEYS.endpoint)]);
-    // Without a secret but subscribed, the server goes on sending until it hears this with a new one. A
-    // page that cannot get one must not hold a logout back.
-    if (!secret && (!endpoint || (wish.leftSince && (await currentSubscription()) === undefined))) {
-      await settleOptOut(wish.id, 'held');
-      return;
-    }
-    await registerAgain(wish.leftSince ? undefined : wish.person);
-  }
-  if (await ready()) await sendOptOut(wish);
-}
-
-async function sendOptOut({ id, leftSince }: { id: string; leftSince: boolean }): Promise<boolean> {
   const [clientKey, baseUrl, installationId, deviceSecret] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
     get<string>(KEYS.installationId),
     get<string>(KEYS.deviceSecret),
   ]);
-  if (!clientKey || !baseUrl || !installationId || !deviceSecret) return false;
+  if (!clientKey || !baseUrl) return false;
+  if (!installationId || !deviceSecret) {
+    // Never registered — there is nothing server-side to revoke.
+    return false;
+  }
 
   const response = await post(
     baseUrl,
@@ -413,22 +275,12 @@ async function sendOptOut({ id, leftSince }: { id: string; leftSince: boolean })
     { 'X-Arsel-Device-Auth': deviceSecret },
     true,
   );
-  if (response.result !== RESULT.success) {
-    // Refused for good: tried again after the logout, it would count for the next person.
-    if (leftSince && response.result !== RESULT.retryable) await settleOptOut(id, 'held');
-    return false;
-  }
+  if (response.result !== RESULT.success) return false;
   // The browser keeps its PushSubscription — the revocation is server-side, and
   // the endpoint is what a later re-subscribe reuses. Recording the status is
   // what stops `isSubscribed()` reporting this browser as reachable.
   await set(KEYS.subscriptionStatus, SUBSCRIPTION_REVOKED);
-  await settleOptOut(id, 'sent');
   return true;
-}
-
-/** Not when the user said something else since. */
-function settleOptOut(id: string, state: OptOut['state']): Promise<unknown> {
-  return update<OptOut>(KEYS.optOut, (last) => (last?.id === id ? { ...last, state } : last));
 }
 
 /**
@@ -443,11 +295,7 @@ function settleOptOut(id: string, state: OptOut['state']): Promise<unknown> {
  * and it never prompts: permission is already granted at this point, so
  * `subscribe()` resolves without user interaction.
  */
-export function reconcile(): Promise<void> {
-  return inTurn(runReconcile);
-}
-
-async function runReconcile(): Promise<void> {
+export async function reconcile(): Promise<void> {
   if (mode === 'none') return;
   if (!isSupported() || Notification.permission !== 'granted') return;
 
@@ -456,9 +304,6 @@ async function runReconcile(): Promise<void> {
     get<string>(KEYS.baseUrl),
   ]);
   if (!clientKey || !baseUrl) return;
-  // The server does not know of this opt-out, so nothing may subscribe this browser but the user.
-  const optedOut = (await get<OptOut>(KEYS.optOut))?.state;
-  if (optedOut === 'pending' || optedOut === 'held') return;
 
   const { body: config } = await getJson<WebPushConfig>(
     baseUrl,
@@ -473,20 +318,18 @@ async function runReconcile(): Promise<void> {
     // Opportunistic maintenance; a broken worker surfaces on promptForPush().
     return;
   }
-  const existing = await readSubscription(registration);
+  const existing = await registration.pushManager.getSubscription();
   const knownVersion = await get<number>(KEYS.vapidKeyVersion);
 
   if (existing && knownVersion === config.keyVersion) return;
 
   // The old subscription must go first: `subscribe()` with a different
   // applicationServerKey throws InvalidStateError while one is still live.
-  if (existing) {
-    await withTimeout(existing.unsubscribe(), BROWSER_TIMEOUT_MS, 'the browser did not answer').catch(() => false);
-  }
+  if (existing) await existing.unsubscribe().catch(() => false);
 
   const fresh = await trySubscribe(registration, config.vapidPublicKey);
   if (!fresh) return;
-  await sendSubscription(fresh, config.keyVersion, await anonymousId());
+  await inTurn(() => registerBrowser(fresh, config.keyVersion));
 }
 
 export async function isSubscribed(): Promise<boolean> {
@@ -522,114 +365,252 @@ export async function isSubscribed(): Promise<boolean> {
  * refusal to prompt on load is what keeps an origin out of Chrome's abusive-
  * notification heuristics, and this path must not become a back door to it.
  *
- * Asks for the secret again when its turn comes: `promptForPush()` racing `init()` must not post twice,
- * which would mint a second `deviceSecret` and strand the first.
+ * In turn: `promptForPush()` racing `init()` must not post twice, which
+ * would mint a second `deviceSecret` and strand the first.
  */
-export async function registerDevice(): Promise<boolean> {
-  const registered = async () => Boolean(await get<string>(KEYS.deviceSecret));
-  if (await registered()) return true;
-  // An opt-out from before a logout goes before this browser moves to the next person.
-  if (!(await finishRebind())) return false;
-  return inTurn(async () => (await registered()) || registerWithoutPush(await anonymousId()));
+export function registerDevice(): Promise<boolean> {
+  return inTurn(async () => {
+    // Already registered by a push subscription: that path mints the same
+    // identifiers, and re-posting would be a pointless second write.
+    if (await get<string>(KEYS.deviceSecret)) return true;
+    const { code } = await registerAgain();
+    if (code === 403) {
+      // The one auth failure on this surface that is not the opaque 404, and the
+      // likeliest misconfiguration: an org whose allowedOrigins was never set
+      // rejects every visitor, because an empty allowlist matches nothing.
+      console.error(
+        `[arsel] this origin is not on the organization's allowed origins list — in-app messaging is disabled`,
+      );
+    }
+    return Boolean(await get<string>(KEYS.deviceSecret));
+  });
 }
 
-async function registerWithoutPush(anon: string | undefined): Promise<boolean> {
-  const [clientKey, baseUrl, subscribed] = await Promise.all([
-    get<string>(KEYS.clientKey),
-    get<string>(KEYS.baseUrl),
-    get<string>(KEYS.endpoint),
-  ]);
-  if (!clientKey || !baseUrl) return false;
+let lastTurn: Promise<unknown> = Promise.resolve();
 
+/** Registrations of this page go out one after the other. Never call it from inside a turn. */
+function inTurn<T>(run: () => Promise<T>): Promise<T> {
+  const turn = lastTurn.then(run);
+  lastTurn = turn.catch(() => {});
+  return turn;
+}
+
+interface Registered {
+  deviceSecret?: string;
+  status?: string;
+}
+
+/** The others wait for a registration, so one without an answer is given up. */
+const REGISTER_TIMEOUT_MS = 30_000;
+const BROWSER_TIMEOUT_MS = 10_000;
+const IDENTITY_TIMEOUT_MS = 10_000;
+const RENEW_INTERVAL_MS = 60 * 60_000;
+const SERVER_ERROR_WAIT_MS = 5_000;
+
+/**
+ * Registers this browser with the current anonymous id.
+ *
+ * `subscription`: null without one, `undefined` when there may be one that this page cannot read.
+ * `refused`: a secret the server does not accept, to be replaced.
+ */
+async function registerBrowser(
+  subscription: PushSubscription | null | undefined,
+  keyVersion: number | null,
+  refused?: string,
+): Promise<Response<Registered>> {
+  const anon = await anonymousId();
   let installationId = await get<string>(KEYS.installationId);
   if (!installationId) {
     installationId = crypto.randomUUID();
     await set(KEYS.installationId, installationId);
   }
 
-  // Subscribed, but this page has no worker to read it from, or the organization switched web push
-  // off since: move the browser and say nothing about its permission.
-  const response = await postInAppOnly(clientKey, baseUrl, installationId, anon,
-    subscribed ? { enablementStatus: undefined } : {});
-
-  if (response.code === 403) {
-    // The one auth failure on this surface that is not the opaque 404, and the
-    // likeliest misconfiguration: an org whose allowedOrigins was never set
-    // rejects every visitor, because an empty allowlist matches nothing.
-    console.error(
-      `[arsel] this origin is not on the organization's allowed origins list — in-app messaging is disabled`,
-    );
-    return false;
+  const renewing = await get<string>(KEYS.renewing);
+  if (renewing) {
+    // It may exist, with this browser's subscription, which the registration below takes back.
+    const answer = await postRegistration(renewing, anon, null);
+    // A refusal is an answer too, and must not keep this browser from registering for good.
+    if (answer.result === RESULT.retryable && answer.code !== 404) return answer;
   }
-  if (!(await settled(anon, response.result))) return false;
+  const response = await postRegistration(installationId, anon, subscription);
+  if (response.result !== RESULT.success) return response;
+  if (renewing && subscription !== undefined) await remove(KEYS.renewing);
 
-  if (response.body?.deviceSecret) {
-    await setSecret(installationId, response.body.deviceSecret);
-    return true;
+  // Issued exactly once, on the call that mints it.
+  if (response.body?.deviceSecret) await setSecret(installationId, response.body.deviceSecret);
+  if (subscription) {
+    await set(KEYS.vapidKeyVersion, keyVersion);
+    await set(KEYS.endpoint, subscription.toJSON().endpoint ?? null);
+    await set(KEYS.subscriptionStatus, response.body?.status ?? null);
   }
-  if (await get<string>(KEYS.deviceSecret)) return true;
-  const subscription = subscribed ? await currentSubscription() : null;
-  // A new installation would leave the one that gets the pushes behind, with no way to opt it out. A
-  // page that can read the subscription moves it.
-  if (subscription === undefined) return false;
-  return renewInstallation(clientKey, baseUrl, anon, subscription);
+  await finish(anon, subscription, refused);
+  return response;
 }
 
-/** After every registration. True when it reached the server. */
-async function settled(anon: string | undefined, result: Result): Promise<boolean> {
-  const reached = result === RESULT.success;
-  // Without an id it moved nobody, so it neither finishes a logout nor was overtaken by one.
-  if (anon === undefined) return reached;
-  // Not awaited: a turn must not wait for another.
-  if (await settleRebind(anon, reached)) void rebind().catch(() => {});
-  return reached;
+/** What has to follow a registration with `anon`. */
+async function finish(
+  anon: string,
+  subscription: PushSubscription | null | undefined,
+  refused?: string,
+): Promise<void> {
+  const changing = (await get<string>(KEYS.rebindPending)) === anon;
+  const held = await get<string>(KEYS.deviceSecret);
+  // A new installation has to wait for this.
+  if (changing && !(await identityDelivered(anon)) && !held) return;
+
+  // An unread subscription would stay behind on the old installation, where nobody can opt it out.
+  // An opted-out browser without one keeps the installation that is opted out.
+  const optedOut = !subscription && (await get<string>(KEYS.subscriptionStatus)) === SUBSCRIPTION_REVOKED;
+  const renews = (!held || held === refused) && subscription !== undefined && !optedOut &&
+    (refused ? !(await accepted(refused)) : await claimRenewal(RENEW_INTERVAL_MS));
+  if (renews) await renewInstallation(anon, subscription);
+  // Only a new secret is worth waiting for the delivery.
+  if (renews || !changing) await sendIdentity(renews || refused !== undefined);
+  await settleRebind(anon);
 }
 
-/**
- * The server issues the secret once, on the call that creates the installation. When that answer was
- * lost, only a new installation gets another one.
- *
- * Called after the old installation registered under the same `anon`, never instead of it:
- * the server puts a new installation on the contact that already holds its push endpoint, so without
- * that step a logged-out browser would return to the previous person.
- */
-async function renewInstallation(
-  clientKey: string,
-  baseUrl: string,
-  anon: string | undefined,
-  subscription: PushSubscription | null,
-): Promise<boolean> {
+/** Anything but another refusal: an outage must not cost the browser its installation. */
+async function accepted(secret: string): Promise<boolean> {
+  const [clientKey, baseUrl, installationId] = await Promise.all([
+    get<string>(KEYS.clientKey),
+    get<string>(KEYS.baseUrl),
+    get<string>(KEYS.installationId),
+  ]);
+  const { code } = await getJson(baseUrl!, bundlePath(clientKey!, installationId!),
+    { 'X-Arsel-Device-Auth': secret }, true, { cache: 'no-store' });
+  return code !== 404;
+}
+
+export function bundlePath(clientKey: string, installationId: string): string {
+  const key = encodeURIComponent(clientKey);
+  const id = encodeURIComponent(installationId);
+  return `/api/v1/orgs/${key}/in-app/bundle?installationId=${id}`;
+}
+
+/** The server gives an installation its secret once. Only a new one gets another. */
+async function renewInstallation(anon: string, subscription: PushSubscription | null): Promise<void> {
   const installationId = crypto.randomUUID();
-  const json = subscription?.toJSON();
-  const response = await postInAppOnly(clientKey, baseUrl, installationId, anon, json && {
-    endpoint: json.endpoint,
-    keys: json.keys,
-    enablementStatus: Notification.permission === 'granted' ? 'AUTHORIZED' : 'DENIED',
-  });
-  await settled(anon, response.result);
-  if (response.result !== RESULT.success || !response.body?.deviceSecret) return false;
-  await setInstallation(installationId, response.body.deviceSecret);
-  return true;
+  await set(KEYS.renewing, installationId);
+  const { body, code } = await postRegistration(installationId, anon, subscription);
+  if (body?.deviceSecret) await setInstallation(installationId, body.deviceSecret);
+  else if (isAnswer(code)) await remove(KEYS.renewing);
 }
 
-function postInAppOnly(
-  clientKey: string,
-  baseUrl: string,
+/** Without one, the server may or may not have done what was asked. */
+const isAnswer = (code: number): boolean => code > 0 && code < 500;
+
+async function postRegistration(
   installationId: string,
-  anon: string | undefined,
-  overrides: Record<string, unknown> = {},
-) {
-  return post<{ deviceSecret?: string }>(baseUrl, subscriptionsPath(clientKey), {
+  anon: string,
+  subscription: PushSubscription | null | undefined,
+): Promise<Response<Registered>> {
+  const [clientKey, baseUrl, endpoint] = await Promise.all([
+    get<string>(KEYS.clientKey),
+    get<string>(KEYS.baseUrl),
+    get<string>(KEYS.endpoint),
+  ]);
+  if (!clientKey || !baseUrl || Date.now() < waitUntilMs) return noResponse();
+  await set(KEYS.identityOwed, true);
+
+  // Posted VERBATIM. Reshaping this object is exactly where an SDK drops the
+  // `auth` secret, and every send then fails encryption with no obvious cause.
+  const json = subscription?.toJSON();
+  const sending = post<Registered>(baseUrl, subscriptionsPath(clientKey), {
     installationId,
     platform: 'web',
+    endpoint: json?.endpoint,
+    keys: json?.keys,
+    // The same id the events API sends.
     anonymousId: anon,
-    // Truthful: no prompt has been shown. Reporting DENIED would mark the
-    // device unreachable for push it was never asked about.
-    enablementStatus: 'NOT_DETERMINED',
+    enablementStatus: enablementStatus(Boolean(json), Boolean(endpoint)),
     deviceTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     deviceLocale: navigator.language,
-    ...overrides,
   });
+  const response = await withTimeout(sending, REGISTER_TIMEOUT_MS, 'no answer').catch(
+    () => ({ ...noResponse<Registered>(), retryAfterMs: SERVER_ERROR_WAIT_MS }),
+  );
+  const waitMs = Math.max(response.retryAfterMs ?? 0, response.code >= 500 ? SERVER_ERROR_WAIT_MS : 0);
+  if (waitMs) waitUntilMs = Date.now() + waitMs;
+  if (isAnswer(response.code) && response.result !== RESULT.success) await remove(KEYS.identityOwed);
+  return response;
+}
+
+function enablementStatus(sendsSubscription: boolean, wasSubscribed: boolean): string | undefined {
+  if (sendsSubscription) return Notification.permission === 'granted' ? 'AUTHORIZED' : 'DENIED';
+  // Truthful: no prompt has been shown. Reporting DENIED would mark the
+  // device unreachable for push it was never asked about. A subscribed
+  // browser says nothing, so that it stays reachable.
+  return wasSubscribed ? undefined : 'NOT_DETERMINED';
+}
+
+/** Queues what identify() stored, if anything, and sends it. The id of the event. */
+async function sendIdentity(waits = true): Promise<number | null> {
+  const known = await Promise.all([externalId(), get(KEYS.email), get(KEYS.phoneNumber)]);
+  const event = known.some(Boolean) ? await enqueue(EVENT_IDENTIFY, {}) : null;
+  if (event !== null) await set(KEYS.reloadAfter, event);
+  await remove(KEYS.identityOwed);
+  if (event === null) return null;
+  if (waits) await flushBriefly();
+  void reloadSoon().catch(() => {});
+  return event;
+}
+
+/** For a page that closed between a registration and the identity after it. */
+export function sendOwedIdentity(): Promise<void> {
+  return inTurn(async () => {
+    // An unfinished change sends its own.
+    if (!(await get(KEYS.identityOwed)) || (await get(KEYS.rebindPending))) return;
+    const last = await get<number>(KEYS.reloadAfter);
+    // One that still waits for the network will do.
+    if (last !== null && (await isQueued(last))) await remove(KEYS.identityOwed);
+    else await sendIdentity(false);
+  });
+}
+
+const isQueued = async (event: number) => (await allEvents(QUEUE.events)).some((row) => row.id === event);
+
+/** The server applies an event a moment after it accepted it. */
+const RELOAD_DELAY_MS = 3_000;
+let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+let reload = (_settled: boolean): Promise<boolean> => Promise.resolve(true);
+
+/**
+ * Loads what depends on the person, true when that worked: after a late change, and, `settled`, once their
+ * identity had time to arrive.
+ */
+export function onReload(run: (settled: boolean) => Promise<boolean>): void {
+  reload = run;
+}
+
+/** Finishes a reload that is due, also one an earlier page left. */
+export async function reloadSoon(): Promise<void> {
+  const event = await get<number>(KEYS.reloadAfter);
+  if (event === null) return;
+  const delivered = !(await isQueued(event));
+  reloadTimer ??= setTimeout(() => {
+    reloadTimer = null;
+    void (async () => {
+      if (!delivered || (await get<number>(KEYS.reloadAfter)) !== event) return reloadSoon();
+      if (await reload(true)) await settleReload(event);
+    })().catch(() => {});
+  }, RELOAD_DELAY_MS);
+}
+
+/** Twice: the first may join a delivery that has already looked at the queue. */
+function flushBriefly(): Promise<void> {
+  return withTimeout(flush().then(flush), IDENTITY_TIMEOUT_MS, 'no answer').catch(() => {});
+}
+
+/** One event per change of `anon`, however often its delivery has to be tried. */
+async function identityDelivered(anon: string): Promise<boolean> {
+  const sent = await get<{ anonymousId: string; event: number | null }>(KEYS.rebindIdentity);
+  let event = sent?.event ?? null;
+  if (sent?.anonymousId === anon) await flushBriefly();
+  else {
+    event = await sendIdentity();
+    await set(KEYS.rebindIdentity, { anonymousId: anon, event });
+  }
+  return event === null || !(await isQueued(event));
 }
 
 /** `undefined` when this page cannot tell: no worker, no support, or no answer. */
@@ -637,82 +618,130 @@ async function currentSubscription(): Promise<PushSubscription | null | undefine
   if (!isSupported()) return undefined;
   try {
     const registration = await activeRegistration();
-    return await readSubscription(registration);
+    return await withTimeout(
+      registration.pushManager.getSubscription(),
+      BROWSER_TIMEOUT_MS,
+      'the browser did not answer',
+    );
   } catch {
     return undefined;
   }
 }
 
-function readSubscription(registration: ServiceWorkerRegistration): Promise<PushSubscription | null> {
-  return withTimeout(
-    registration.pushManager.getSubscription(),
-    BROWSER_TIMEOUT_MS,
-    'the browser did not answer',
-  );
-}
-
-/**
- * Re-register under the anonymous id `reset()` just rotated. Registration is the
- * only call that carries it, and it is what binds this browser to a contact —
- * without this, a logged-out browser keeps receiving the previous person's
- * pushes and in-app messages.
- */
-export function rebind(): Promise<void> {
-  return inTurn(async () => {
-    // Never registered: nothing is bound to anyone yet.
-    if (!(await get<string>(KEYS.installationId))) await remove(KEYS.rebindPending);
-    // One turn covers every logout made before it.
-    if (!(await get<string>(KEYS.rebindPending))) return;
-    // An opt-out from before the logout goes first, and the logout waits for it.
-    if ((await waitingOptOut())?.leftSince) await optOutInTurn();
-    if (!(await waitingOptOut())?.leftSince) await registerAgain(await anonymousId());
-    if (await get<string>(KEYS.rebindPending)) retryRebind();
-    else failedRebinds = 0;
-  });
-}
-
-let failedRebinds = 0;
-let rebindTimer: ReturnType<typeof setTimeout> | null = null;
-let whenMoved = (): void => {};
-
-/** Called when a logout got through that had to be sent again. */
-export function onLateRebind(run: () => void): void {
-  whenMoved = run;
-}
-
-/** A tab that stays in view gets no other sign that the server is back. One timer, however many fail. */
-function retryRebind(): void {
-  rebindTimer ??= setTimeout(() => {
-    rebindTimer = null;
-    void finishRebind().then((moved) => moved && whenMoved()).catch(() => {});
-  }, backoffMs((failedRebinds += 1), null));
-}
-
-/**
- * For `anon`, and with a new secret when this browser has none. Without an id the server leaves the
- * browser on the contact it is on.
- */
-async function registerAgain(anon: string | undefined): Promise<void> {
+/** With the push subscription this browser already has, if any. Never prompts. */
+async function registerAgain(refused?: string): Promise<Response<Registered>> {
   const [endpoint, keyVersion] = await Promise.all([
     get<string>(KEYS.endpoint),
     get<number>(KEYS.vapidKeyVersion),
   ]);
-  // A push-subscribed browser re-sends its real subscription: the in-app-only
-  // body reports NOT_DETERMINED, which would mark a granted device unreachable.
   const subscription = endpoint ? await currentSubscription() : null;
-  if (subscription && keyVersion != null) {
-    await sendSubscription(subscription, keyVersion, anon);
-    if ((await get<string>(KEYS.rebindPending)) !== anon && (await get<string>(KEYS.deviceSecret))) return;
+  let response = await registerBrowser(subscription, keyVersion, refused);
+  // The organization may have switched web push off since.
+  if (subscription && response.code === 404) response = await registerBrowser(undefined, null, refused);
+  // An answer that will not change soon. The next page load asks again.
+  if (response.result === RESULT.permanent || response.code === 404) {
+    refusedUntilMs = Date.now() + RENEW_INTERVAL_MS;
   }
-  await registerWithoutPush(anon);
+  return response;
 }
 
 /**
- * True once the server knows about the last logout, finishing it now when it does not. Until then it
- * still answers this browser with the previous person's messages, so nothing may be asked for.
+ * Registers this browser with the anonymous id it changed to, if the server has not confirmed that yet.
+ * Without this, a logged-out browser keeps receiving the previous person's
+ * pushes and in-app messages.
+ *
+ * `anew`: after a call of the site's own, which an earlier refusal does not hold back.
+ * Calls made while another registration is under way share the next one.
+ */
+export function rebind(anew = false): Promise<void> {
+  askedAnew ||= anew;
+  nextRebind ??= inTurn(async () => {
+    nextRebind = null;
+    if (askedAnew) refusedUntilMs = 0;
+    askedAnew = false;
+    const anon = await get<string>(KEYS.rebindPending);
+    if (!anon) {
+      // Another tab finished it.
+      if (failedRebinds > 0) reloadLate();
+      return;
+    }
+    // Never registered: there is nothing to change.
+    if (!(await get<string>(KEYS.installationId))) {
+      await remove(KEYS.rebindPending);
+      return;
+    }
+    if (Date.now() < refusedUntilMs) return;
+    if (Date.now() < waitUntilMs) {
+      if (!rebindTimer) retryRebind();
+      return;
+    }
+
+    const registered = (await get<{ anonymousId: string }>(KEYS.rebindIdentity))?.anonymousId === anon;
+    if (registered) {
+      await finish(anon, (await get<string>(KEYS.endpoint)) ? await currentSubscription() : null);
+    } else await registerAgain();
+
+    if (!(await get<string>(KEYS.rebindPending))) {
+      if (failedRebinds > 0) reloadLate();
+    } else if (Date.now() >= refusedUntilMs) retryRebind();
+  });
+  return nextRebind;
+}
+
+let nextRebind: Promise<void> | null = null;
+let askedAnew = false;
+
+let refusedUntilMs = 0;
+/** As the server asked for, or after an error of its own, whatever sets off the next registration. */
+let waitUntilMs = 0;
+
+/** For what somebody just clicked: waits out such an error, but not a longer time the server asked for. */
+export async function serverWait(): Promise<void> {
+  const waitMs = waitUntilMs - Date.now();
+  if (waitMs > 0 && waitMs <= SERVER_ERROR_WAIT_MS) {
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+}
+let failedRebinds = 0;
+let rebindTimer: ReturnType<typeof setTimeout> | null = null;
+
+function reloadLate(): void {
+  failedRebinds = 0;
+  void reload(false).catch(() => {});
+}
+
+/** A tab that stays in view gets no other sign that the server is back. */
+function retryRebind(): void {
+  failedRebinds += 1;
+  rebindTimer ??= setTimeout(() => {
+    rebindTimer = null;
+    void rebind().catch(() => {});
+  }, backoffMs(failedRebinds, Math.max(0, waitUntilMs - Date.now())));
+}
+
+/**
+ * True once the server confirmed the last change of person, asking it now when it has not. Until then it
+ * may answer with the previous person's messages.
  */
 export async function finishRebind(): Promise<boolean> {
   if (!(await get<string>(KEYS.rebindPending))) return true;
   await rebind();
   return !(await get<string>(KEYS.rebindPending));
+}
+
+/** The server refused `secret`: registers again, at most once an hour. True when it is worth another try. */
+export function recoverSecret(secret: string): Promise<boolean> {
+  return inTurn(async () => {
+    if ((await get<string>(KEYS.deviceSecret)) === secret) {
+      if (Date.now() < waitUntilMs || !(await claimRenewal(RENEW_INTERVAL_MS))) return false;
+      return (await registerAgain(secret)).result === RESULT.success;
+    }
+    const held = await get<string>(KEYS.deviceSecret);
+    return held !== null;
+  });
+}
+
+/** The same for a caller that does not wait: what depends on the person is loaded again when it worked. */
+export function recoverLater(secret: string): void {
+  void recoverSecret(secret).then((recovered) => recovered && reload(false)).catch(() => {});
 }

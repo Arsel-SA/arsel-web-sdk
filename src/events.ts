@@ -6,14 +6,11 @@ import {
   anonymousId,
   externalId as storedExternalId,
   get,
-  removeEvents,
-  set,
-  update,
+  removeEvent,
 } from './store';
 import type { PendingEvent } from './store';
 import { backoffMs } from './retry';
-import { withLock } from './lock';
-import { ANSWER_TIMEOUT_MS, RESULT, post } from './transport';
+import { RESULT, post } from './transport';
 import type { EventProperties } from './types';
 
 export const EVENTS_PATH = '/v1/events/send';
@@ -130,10 +127,11 @@ export async function enqueue(
   name: string,
   properties: EventProperties,
   timestampMs = Date.now(),
-): Promise<void> {
-  await addEvent(QUEUE.events, await buildBody(name, properties, timestampMs), crypto.randomUUID());
+): Promise<number> {
+  const id = await addEvent(QUEUE.events, await buildBody(name, properties, timestampMs), crypto.randomUUID());
   // Fire-and-forget: track() must not make the caller wait on the network.
   void flush().catch(() => {});
+  return id;
 }
 
 let inFlight: Promise<void> | null = null;
@@ -172,10 +170,7 @@ function scheduleRetry(retryAfterMs: number | null): void {
   attempt += 1;
   const waitMs = backoffMs(attempt, retryAfterMs);
   retryNotBeforeMs = Date.now() + waitMs;
-  flushIn(waitMs);
-}
 
-function flushIn(waitMs: number): void {
   if (retryTimer !== null) clearTimeout(retryTimer);
   retryTimer = setTimeout(() => {
     retryTimer = null;
@@ -187,57 +182,15 @@ function flushIn(waitMs: number): void {
  * Deliver everything queued, oldest first.
  *
  * Serialised, because two concurrent drains would both read the same rows and
- * send each event twice. A caller arriving mid-drain gets the in-flight promise,
- * which then looks at the queue once more: its event may have been saved after
- * the last look.
+ * send each event twice. A caller arriving mid-drain gets the in-flight promise
+ * rather than a silent no-op, so `await flush()` actually means "delivered".
  */
 export function flush(): Promise<void> {
-  again = true;
-  inFlight ??= (async () => {
-    try {
-      while (again) {
-        again = false;
-        await withLock('arsel_events', drain);
-      }
-    } finally {
-      inFlight = null;
-    }
-  })();
-  return inFlight;
-}
-
-let again = false;
-
-interface Sender {
-  id: string;
-  untilMs: number;
-  /** Held the lock. Whoever is granted it next knows that this one is gone. */
-  locked: boolean;
-}
-
-/** Set on first use: loading the SDK must not fail where there is no `randomUUID`. */
-let me = '';
-/** One request, and time to write down that it arrived. */
-const CLAIM_MS = ANSWER_TIMEOUT_MS + 5_000;
-
-/**
- * The queue is shared by every tab, and two that read the same rows would both send them. The lock
- * alone does not prevent it, since the wait for one has a limit. So a page also writes down that it is
- * sending, before it reads the rows for each request.
- *
- * 0 when this page may send, otherwise for how long another one may still be at it.
- */
-async function claim(locked: boolean): Promise<number> {
-  me ||= crypto.randomUUID();
-  const now = Date.now();
-  let waitMs = 0;
-  await update<Sender>(KEYS.eventSender, (sender) => {
-    const left = sender && sender.id !== me && !(locked && sender.locked) ? sender.untilMs - now : 0;
-    // More than a whole claim: the clock was set back.
-    waitMs = left > 0 && left <= CLAIM_MS ? left : 0;
-    return waitMs ? sender : { id: me, untilMs: now + CLAIM_MS, locked };
+  if (inFlight) return inFlight;
+  inFlight = drain().finally(() => {
+    inFlight = null;
   });
-  return waitMs;
+  return inFlight;
 }
 
 /**
@@ -270,7 +223,7 @@ function reportPermanentDrop(
   );
 }
 
-async function drain(locked: boolean): Promise<void> {
+async function drain(): Promise<void> {
   // Every trigger routes through here, so one gate covers track(), `online`,
   // visibilitychange and the retry timer alike.
   if (Date.now() < retryNotBeforeMs) return;
@@ -281,54 +234,45 @@ async function drain(locked: boolean): Promise<void> {
   ]);
   if (!clientKey || !baseUrl) return;
 
-  try {
-    await deliver(clientKey, baseUrl, locked);
-  } finally {
-    await update<Sender>(KEYS.eventSender, (sender) => (sender?.id === me ? null : sender));
-  }
-}
-
-async function deliver(clientKey: string, baseUrl: string, locked: boolean): Promise<void> {
   // Re-reads until the queue is empty: anything enqueued while we were on the
   // network would otherwise sit there until the next unrelated trigger.
   for (;;) {
-    const waitMs = await claim(locked);
-    if (waitMs) return flushIn(waitMs);
-    const queued = await allEvents(QUEUE.events, MAX_BATCH);
-    if (queued.length === 0) return;
+    const pending = await allEvents(QUEUE.events);
+    if (pending.length === 0) return;
 
-    // A request without an answer may have arrived, also one from a page that is gone. It is repeated
-    // with the same events, or the server could not tell by the key that it has them.
-    const last = await get<number>(KEYS.eventBatch);
-    const unanswered = queued.filter((event) => event.id! <= (last ?? 0));
-    const batch = unanswered.length ? unanswered : queued;
-    await set(KEYS.eventBatch, batch[batch.length - 1]!.id);
-
-    const items = batch.map((event) => JSON.parse(event.body) as Record<string, unknown>);
-    const response = await post(
-      baseUrl,
-      EVENTS_PATH,
-      batch.length === 1 ? items[0] : { events: items },
-      {
-        Authorization: `Bearer ${clientKey}`,
-        'Idempotency-Key': batchKey(batch),
-      },
-    );
-    // Stop at the first retryable failure rather than skipping past it — a
-    // later batch overtaking an earlier one would reorder a user's history.
-    if (response.result === RESULT.retryable) {
-      scheduleRetry(response.retryAfterMs);
-      return;
+    for (let i = 0; i < pending.length; i += MAX_BATCH) {
+      const batch = pending.slice(i, i + MAX_BATCH);
+      const items = batch.map(
+        (event) => JSON.parse(event.body) as Record<string, unknown>,
+      );
+      const response = await post(
+        baseUrl,
+        EVENTS_PATH,
+        batch.length === 1 ? items[0] : { events: items },
+        {
+          Authorization: `Bearer ${clientKey}`,
+          'Idempotency-Key': batchKey(batch),
+        },
+      );
+      // Stop at the first retryable failure rather than skipping past it — a
+      // later batch overtaking an earlier one would reorder a user's history.
+      // The whole batch retries under the same key, so a request that landed
+      // but timed out on the way back dedupes instead of double-counting.
+      if (response.result === RESULT.retryable) {
+        scheduleRetry(response.retryAfterMs);
+        return;
+      }
+      // Success or permanent: either way it is settled. A 4xx will never
+      // succeed on a retry, and holding it would wedge everything behind it.
+      if (response.result === RESULT.success) {
+        // A batch landed, so the backend is taking traffic again.
+        noteDelivered();
+      } else {
+        reportPermanentDrop(items, response.code, response.body);
+      }
+      for (const event of batch) {
+        if (event.id !== undefined) await removeEvent(QUEUE.events, event.id);
+      }
     }
-    // Success or permanent: either way it is settled. A 4xx will never
-    // succeed on a retry, and holding it would wedge everything behind it.
-    if (response.result === RESULT.success) {
-      // A batch landed, so the backend is taking traffic again.
-      noteDelivered();
-    } else {
-      reportPermanentDrop(items, response.code, response.body);
-    }
-    // All at once: a page that closes halfway would leave a batch with another key.
-    await removeEvents(QUEUE.events, batch[batch.length - 1]!.id!);
   }
 }

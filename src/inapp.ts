@@ -1,9 +1,10 @@
-import { finishRebind } from './push';
+import { bundlePath, finishRebind, recoverLater } from './push';
 import {
   KEYS,
   QUEUE,
   addEvent,
   allEvents,
+  clearEvents,
   countEvents,
   get,
   remove,
@@ -32,6 +33,8 @@ const MAX_QUEUED_BEACONS = 500;
 const BEACON_BATCH_MAX = 50;
 const MAX_VISIBLE_SECONDS = 86_400;
 const DEFAULT_TTL_SECONDS = 900;
+/** For messages loaded before the server had time to apply a login. */
+const EARLY_TTL_SECONDS = 60;
 
 const DEFAULT_RULES = {
   maxPerSession: 1,
@@ -68,11 +71,7 @@ let session: SessionCounts = { startedAt: 0, counts: {} };
 let active: string | null = null;
 let pendingTimer: ReturnType<typeof setTimeout> | null = null;
 let suppressed = false;
-let refreshPromise: Promise<void> | null = null;
-/** {@link load}, while it runs. */
-let loading: Promise<void> | null = null;
-/** A message later than this after what set it off would come out of nowhere. */
-const LATE_MS = 3_000;
+let refreshPromise: Promise<boolean> | null = null;
 /** Goes up when the person changes; an answer asked for under an older value is thrown away. */
 let audience = 0;
 let renderer: ((message: InAppMessage) => void) | null = null;
@@ -143,20 +142,18 @@ export async function clearAudience(): Promise<void> {
   await remove(KEYS.inAppBundle);
 }
 
-/** The messages of whoever is here now, once `after` is over. */
-export function load(after?: Promise<unknown>): Promise<void> {
-  const mine = (async () => {
-    await after?.catch(() => {});
-    // A fetch for the old person may still be out. Joining it would leave the new one without any.
-    await refreshPromise?.catch(() => {});
-    if (started) await refresh(true);
-  })()
-    .catch(() => {})
-    .finally(() => {
-      if (loading === mine) loading = null;
-    });
-  loading = mine;
-  return mine;
+/** What the last person answered must not be sent for the next one. */
+export function dropBeacons(): Promise<unknown> {
+  return clearEvents(QUEUE.inAppBeacons);
+}
+
+/** The messages of whoever is here now. `settled`: the server knows them by now. True when it answered. */
+export async function load(settled = false): Promise<boolean> {
+  // Joining a fetch for the last person would leave this one without any.
+  await refreshPromise?.catch(() => {});
+  // Not started yet, where this page shows messages at all.
+  if (!started) return renderer === null;
+  return refresh(true, settled);
 }
 
 /** Reserved `arsel_iam_sync` push. Inert-but-ready: nothing emits it yet. */
@@ -168,35 +165,36 @@ export function handleSyncPing(): void {
 // Bundle
 // ---------------------------------------------------------------------------
 
-export function refresh(force = false): Promise<void> {
+export function refresh(force = false, settled = false): Promise<boolean> {
   // Single-flight. `GET /bundle` is throttled per ORG but not per device — the
   // throttle guard reads installationId from the request body and the bundle
   // carries it in the query — so one browser refetching in a loop can 429 every
   // other device in the org. This and the TTL gate are load-bearing.
-  refreshPromise ??= runRefresh(force).finally(() => {
+  refreshPromise ??= runRefresh(force, settled).finally(() => {
     refreshPromise = null;
   });
   return refreshPromise;
 }
 
-async function runRefresh(force: boolean): Promise<void> {
-  if (!started) return;
+async function runRefresh(force: boolean, settled: boolean): Promise<boolean> {
+  if (!started) return true;
   const now = Date.now();
   if (
     !force &&
     bundle &&
-    now - bundle.fetchedAtMs < bundle.ttlSeconds * MS_PER_SECOND
+    now - bundle.fetchedAtMs <
+      (bundle.early ? EARLY_TTL_SECONDS : bundle.ttlSeconds) * MS_PER_SECOND
   ) {
-    return;
+    return true;
   }
 
   const asked = audience;
-  // After a logout the server still answers with the previous person's bundle until this lands.
-  if (!(await finishRebind())) return;
+  if (!(await finishRebind())) return false;
+  const early = !settled && (await get(KEYS.reloadAfter)) !== null;
   const auth = await readAuth();
   // No secret means registration never completed. Silent by design: an org that
   // has not provisioned push at all is ordinary onboarding, not an error.
-  if (!auth) return;
+  if (!auth) return true;
 
   const path = bundlePath(auth.clientKey, auth.installationId);
   const headers: Record<string, string> = {
@@ -217,31 +215,32 @@ async function runRefresh(force: boolean): Promise<void> {
     response = await fetchBundle(auth.baseUrl, path, headers);
   }
 
-  if (asked !== audience) return;
+  if (asked !== audience) return false;
 
   // Checked BEFORE the result: classify() maps 304 to `permanent`, which would
   // discard the cache on every successful revalidation.
   if (response.code === NOT_MODIFIED) {
     if (bundle) {
-      bundle = { ...bundle, fetchedAtMs: now };
+      bundle = { ...bundle, fetchedAtMs: now, early };
       await set(KEYS.inAppBundle, bundle);
     }
-    return;
+    return true;
   }
 
   if (response.result !== RESULT.success || !response.body) {
-    // `reauth` deliberately does NOT clear installationId/deviceSecret: a bare
-    // 404 here also means an unknown clientKey or an unprovisioned org, and the
-    // secret is issued exactly once — clearing it strands this browser forever.
-    return;
+    // A bare 404 also means an unknown clientKey or an unprovisioned org, so the
+    // secret is only ever replaced by another one, never cleared.
+    if (response.code === NOT_FOUND) recoverLater(auth.deviceSecret);
+    return response.result !== RESULT.retryable;
   }
   if (!conditional) unconditionalHasWorked = true;
 
   const parsed = parseBundle(response.body, now);
-  if (!parsed) return;
-  bundle = parsed;
+  if (!parsed) return true;
+  bundle = { ...parsed, early };
   await set(KEYS.inAppBundle, bundle);
   await pruneState(parsed, now);
+  return true;
 }
 
 function fetchBundle(
@@ -255,12 +254,6 @@ function fetchBundle(
     // If-None-Match never reaches the server and 304 never happens.
     cache: 'no-store',
   });
-}
-
-function bundlePath(clientKey: string, installationId: string): string {
-  const key = encodeURIComponent(clientKey);
-  const id = encodeURIComponent(installationId);
-  return `/api/v1/orgs/${key}/in-app/bundle?installationId=${id}`;
 }
 
 async function readAuth(): Promise<DeviceAuth | null> {
@@ -558,15 +551,6 @@ export function observe(
   eventName: string | null,
   properties: EventProperties = {},
 ): void {
-  // Nobody waits for the new person's messages after a login, so what sets one off can come first.
-  if (loading && !bundle) {
-    const asked = audience;
-    const since = Date.now();
-    void loading.then(() => {
-      if (asked === audience && Date.now() - since < LATE_MS) observe(type, eventName, properties);
-    });
-    return;
-  }
   try {
     const message = pick(Date.now(), type, eventName, properties);
     if (!message) return;
@@ -743,11 +727,13 @@ export async function flushBeacons(): Promise<void> {
   const auth = await readAuth();
   if (!auth) return;
 
+  const asked = audience;
   const pending = await allEvents(QUEUE.inAppBeacons);
   if (pending.length === 0) return;
 
   const path = `/api/v1/orgs/${encodeURIComponent(auth.clientKey)}/in-app/events`;
   for (let i = 0; i < pending.length; i += BEACON_BATCH_MAX) {
+    if (asked !== audience) return;
     const batch = pending.slice(i, i + BEACON_BATCH_MAX);
     const response = await post(
       auth.baseUrl,
@@ -820,6 +806,7 @@ function parseDate(value: unknown): number | null {
 /** `CODE_NO_RESPONSE` from transport; re-declared to avoid a value import cycle. */
 const CODE_OFFLINE = -1;
 const NOT_MODIFIED = 304;
+const NOT_FOUND = 404;
 
 /**
  * Derived from `WEB_LAYOUTS`, not written out again.
@@ -941,6 +928,7 @@ interface CachedBundle {
   bundleVersion: string;
   ttlSeconds: number;
   fetchedAtMs: number;
+  early?: boolean;
   messages: InAppMessage[];
 }
 

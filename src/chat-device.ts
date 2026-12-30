@@ -1,4 +1,4 @@
-import { finishRebind, registerDevice } from './push';
+import { finishRebind, registerDevice, serverWait } from './push';
 import { KEYS, get } from './store';
 
 /**
@@ -16,16 +16,17 @@ export interface Device {
   deviceSecret: string;
 }
 
-/** Null until registered, and after a logout until the server moved this browser off the last person. */
+/** Null until registered, and while the server has not confirmed a change of person. */
 export async function readDevice(): Promise<Device | null> {
-  const [clientKey, baseUrl, installationId, deviceSecret, rebindPending] = await Promise.all([
+  const [clientKey, baseUrl, installationId, deviceSecret, pending] = await Promise.all([
     get<string>(KEYS.clientKey),
     get<string>(KEYS.baseUrl),
     get<string>(KEYS.installationId),
     get<string>(KEYS.deviceSecret),
     get<string>(KEYS.rebindPending),
   ]);
-  if (rebindPending && !(await finishRebind())) return null;
+  // Read again afterwards: finishing it can replace the installation.
+  if (pending) return (await finishRebind()) ? readDevice() : null;
   if (!clientKey || !baseUrl || !installationId || !deviceSecret) return null;
   return { clientKey, baseUrl, installationId, deviceSecret };
 }
@@ -34,6 +35,7 @@ export async function readDevice(): Promise<Device | null> {
 export async function ensureDevice(): Promise<Device | null> {
   const existing = await readDevice();
   if (existing) return existing;
+  await serverWait();
   if (!(await registerDevice())) return null;
   return readDevice();
 }

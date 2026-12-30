@@ -324,7 +324,7 @@ describe('rebind', () => {
 
   it('never downgrades a push-subscribed browser it cannot read the subscription of', async () => {
     // Events-only init: no worker to ask. NOT_DETERMINED would mark a granted device
-    // unreachable, so the browser moves to the new person and says nothing about permission.
+    // unreachable, so the request says nothing about permission.
     stubBrowser(async () => fakeRegistration());
     const calls = stubApi();
     await seedRegistered('https://push.example/ep-1');

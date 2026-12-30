@@ -73,16 +73,7 @@ async function record(path: string, code: number): Promise<void> {
   }
 }
 
-/** A request without an answer is given up after this. The queues wait for one, in every tab. */
-export const ANSWER_TIMEOUT_MS = 30_000;
-
-/**
- * Browsers refuse a `keepalive` request when the bodies of all those on their way pass 64 KiB, and a
- * refused one looks like being offline: a large batch would block its queue for good. Some room is left
- * for the site's own.
- */
-const KEEPALIVE_ROOM = 60 * 1024;
-let keptAlive = 0;
+const KEEPALIVE_MAX_BYTES = 60 * 1024;
 
 export async function post<T = unknown>(
   baseUrl: string,
@@ -91,32 +82,24 @@ export async function post<T = unknown>(
   headers: Record<string, string> = {},
   authenticated = false,
 ): Promise<Response<T>> {
-  const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), ANSWER_TIMEOUT_MS);
+  let response: globalThis.Response;
   const payload = JSON.stringify(body);
-  const size = new TextEncoder().encode(payload).length;
-  const keepalive = keptAlive + size <= KEEPALIVE_ROOM;
-  if (keepalive) keptAlive += size;
   try {
-    const response = await fetch(baseUrl + path, {
+    response = await fetch(baseUrl + path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...SDK_HEADER, ...headers },
       body: payload,
       // The SDK never relies on cookies, and sending them would attach a
       // first-party session to a cross-origin call for no reason.
       credentials: 'omit',
-      keepalive,
-      signal: timeout.signal,
+      // Browsers refuse a larger one, which would block the queue for good.
+      keepalive: new TextEncoder().encode(payload).length <= KEEPALIVE_MAX_BYTES,
     });
-    // Inside, so an answer whose body never ends is given up as well.
-    return await settled<T>(path, response, authenticated);
   } catch {
     await record(path, CODE_NO_RESPONSE);
     return noResponse();
-  } finally {
-    clearTimeout(timer);
-    if (keepalive) keptAlive -= size;
   }
+  return settled<T>(path, response, authenticated);
 }
 
 /**
@@ -145,7 +128,7 @@ export async function postForm<T = unknown>(
   return settled<T>(path, response, authenticated);
 }
 
-function noResponse<T>(): Response<T> {
+export function noResponse<T>(): Response<T> {
   return {
     result: RESULT.retryable,
     code: CODE_NO_RESPONSE,
@@ -182,22 +165,18 @@ export async function getJson<T>(
   authenticated = false,
   init: RequestInit = {},
 ): Promise<Response<T>> {
-  const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), ANSWER_TIMEOUT_MS);
+  let response: globalThis.Response;
   try {
-    const response = await fetch(baseUrl + path, {
+    response = await fetch(baseUrl + path, {
       ...init,
       credentials: 'omit',
       headers: { ...SDK_HEADER, ...headers },
-      signal: timeout.signal,
     });
-    // A 304 carries no body at all, and a non-JSON error page is not worth
-    // throwing over — the status is what the caller branches on.
-    return await settled<T>(path, response, authenticated);
   } catch {
     await record(path, CODE_NO_RESPONSE);
     return noResponse();
-  } finally {
-    clearTimeout(timer);
   }
+  // A 304 carries no body at all, and a non-JSON error page is not worth
+  // throwing over — the status is what the caller branches on.
+  return settled<T>(path, response, authenticated);
 }

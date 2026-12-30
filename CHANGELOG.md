@@ -7,36 +7,27 @@ Breaking changes to the public surface wait for a major release, and are listed 
 
 ## [Unreleased]
 
-### Breaking changes
+### Behaviour changes
 
-No public function changed, so existing code builds as it is. These change what a call does. The backend
-stays compatible with every released SDK version, so nobody has to update.
+No public function changed, so existing code builds as it is.
 
-- **`identify()` with a different `externalId` now does a `reset()` first,** which gives a new anonymous ID
-  and drops the stored email and phone number.
-  It also ends the open session, so the next return to the page starts a new one and can trigger "app
-  open" messages.
-  *What to do:* pass the email and phone number again if they still apply, and do not keep the anonymous
-  ID across logins.
-- **An in-app message on screen closes when the person changes.** No dismissal is reported for it.
-  *What to do:* nothing, unless you call `reset()` or `identify()` while a message you need is open.
-- **After a logout, in-app messages and the chat wait until the server confirms it.** Without a connection
-  neither shows until the network is back.
-  *What to do:* nothing, unless your page expects one of them right after `reset()`. Do not rely on that.
-- **`reset()` and `identify()` resolve once the change is stored in the browser,** not when the server has it.
-  A logout that is still queued when the last tab closes is sent on the next visit.
-  *What to do:* you can await them before leaving the page. Do not read them as the server's confirmation.
-- **An `optOut()` that failed is sent later,** when the network is back or on the next page load. It answers
-  `false` as before.
-  *What to do:* call `promptForPush()` if the user changes their mind. An accepted prompt takes back an
-  opt-out that was not sent yet.
-- **`flushNow()` can return with events still queued,** when another tab holds the queue for more than ten
-  seconds.
-  *What to do:* treat it as an attempt. The events go out once that tab is done.
-- **The installation ID can change,** when the browser lost its device secret and registers again.
-  *What to do:* read it from `diagnostics()` when you need it instead of storing it for good.
-- **A blank `externalId` counts as not given.** It used to be stored.
-  *What to do:* call `reset()` to log somebody out, not `identify()` with an empty ID.
+- **`identify()` with a different `externalId` does a `reset()` first:** a new anonymous ID, and the stored
+  email and phone number are dropped. The open session ends without an `arsel.session_end`.
+  *To upgrade:* pass the email and phone number again if they still apply.
+- **`reset()` and a change of person close an in-app message on screen,** without a reported dismissal.
+  Clicks and form answers of the last person that were not sent yet are dropped.
+- **The anonymous ID changes once after the update** in browsers where somebody is logged in.
+  *To upgrade:* read it with `getAnonymousId()`, do not store it.
+- **More `arsel.identify` events:** the SDK sends one itself after it registers a browser whose person is
+  known, so also once after the update. *To upgrade:* do not count logins by this event.
+- **In-app messages and the chat wait until the server confirms the browser** after the update, a `reset()`
+  or a change of person. Without a connection they show once the network is back. Both are loaded again a
+  few seconds after a login with a new `externalId`; until then a message shown when the site opens waits.
+- **A browser where nobody is logged in registers again at the first login after the update.**
+- **The installation ID can change,** when the browser needs a new device secret. It asks for one at most
+  once an hour. *To upgrade:* if you store
+  it on your server, send `(await Arsel.diagnostics()).installationId` again on each visit.
+- **A blank `externalId` counts as not given.** *To upgrade:* call `reset()` to log somebody out.
 
 ### Added
 
@@ -95,40 +86,17 @@ stays compatible with every released SDK version, so nobody has to update.
   buttons always wrote white on the organization's colour, so a lime or yellow left them nearly
   blank. They now take the widget's near-black when it reads better, and links, quick replies,
   file links and focus rings use the colour darkened until it reaches 4.5:1 on white (WCAG AA).
-- **A logout could leave the previous person's messages behind.** Made offline, `reset()` never
-  reached the server, so the browser kept getting their pushes, in-app messages and chat. An answer
-  already on its way at logout was kept, and a delayed in-app message still appeared. `reset()` now
-  clears everything stored before it uses the network, and is finished on the next page load or when the
-  network is back. Other open tabs drop them too: at once, or when next looked at in a browser without
-  `BroadcastChannel`.
-- **`identify()` as somebody else kept the previous person's details.** Without a `reset()` in
-  between, their email and phone number were sent with the new `externalId` and the browser stayed on
-  their contact. Calls now apply in the order they are made, so `identify()` or `reset()` followed by
-  `track()` needs no `await` in between.
-- **A browser whose first registration answer was lost never got in-app messages or chat.** The
-  server issues the device secret once. The browser now registers as a new installation when it has
-  none.
-- **An event could be counted twice when the page was left during its request.** The next page now repeats
-  that request with the same events and key, so the server recognises it.
-- **Two open tabs could send the same event twice.** Tabs now take turns delivering the queue,
-  also where the browser has no Web Locks, refuses them or never frees one, and a request that gets no
-  answer in 30 seconds is given up and tried again.
-- **A logout or an opt-out could be undone by a request still on its way.** A push registration for the
-  last person could land after the logout, and an `optOut()` made while the browser was being subscribed
-  answered `false` and left it subscribed. The SDK now sends these one after the other, across tabs too,
-  so the last call counts.
-- **An opt-out could be lost when it failed or the page closed.** `optOut()` is now stored before it is sent.
-- **A large batch of events could block the queue for good.** Browsers refuse `keepalive` requests of more
-  than 64 KiB in all. Such a batch is now sent as a normal request, so it can be cut off when the page
-  closes, and then goes out on the next one.
-- **A logout that failed once waited until the tab was looked at again.** It is now tried again after 5
-  seconds, then ever more slowly, up to 7.5 minutes apart.
-- **A logout in another tab could leave this one without in-app messages** until it was looked at again.
-- **A browser with push that lost its device secret stayed on the last person after a logout,** and
-  could not opt out. Both now register it again first.
-- **`screen()` skipped two checks `track()` makes.** Before `init()` it went ahead of the install
-  event, which was then never sent; after a refused `init()` it stored events that could not be
-  delivered.
+- **Signing in as somebody else without a `reset()` left the browser with the previous person.** It now
+  changes with the login. Browsers already in that state are corrected once after the update, without a
+  new login.
+- **A `reset()` made offline never reached the server.** It is now finished when the network is back or on
+  the next page load. Answers still on their way for the previous person are thrown away.
+- **A browser whose device secret was lost or refused stayed without in-app messages and chat.** It now
+  registers again, at most once an hour, unless it opted out of push and has no push subscription left.
+- **`identify()` and `reset()` apply in the order they are called,** so a `track()` right after one needs no
+  `await` in between.
+- **A batch of events over 64 KiB blocked the queue.** Browsers refuse `keepalive` requests of that size, so
+  it is sent without.
 
 ## [1.3.1] — 2026-11-04
 

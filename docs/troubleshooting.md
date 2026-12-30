@@ -79,8 +79,9 @@ Merges are not reversible, which is why the backend refuses ambiguous ones rathe
 ### Events attach to the wrong person on a shared computer
 
 `reset()` isn't being called on logout, or the app uses `installationId` as a user id. The
-installation id names the browser profile and survives logout on purpose; the anonymous id names the
-person and is rotated by `reset()`.
+installation id names the browser profile, survives logout on purpose and can change when the browser
+needs a new device secret; the anonymous id names the person and is rotated by `reset()`, and by
+`identify()` with another `externalId`.
 
 ### `identify()` seems to do nothing
 

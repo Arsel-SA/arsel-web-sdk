@@ -133,8 +133,11 @@ deferring it leaves the two contacts split until something unrelated happens to 
 An `externalId` other than the stored one is somebody else: the SDK does a [`reset()`](#reset) first,
 so nothing of the previous person is sent or shown under the new one.
 
-The promise resolves once the identifiers are stored and the event is queued. It does not wait for the
-server.
+The SDK also sends `arsel.identify` itself after it registers a browser whose person is known. In-app
+messages and the chat are loaded again a few seconds after a login with a new `externalId`.
+
+The promise resolves once the browser is registered for a new person, or that attempt failed, which can take
+a minute on a hanging connection. The person is stored right away, so you don't have to await it.
 
 See [Identity](identity.md) for merge and conflict rules.
 
@@ -155,11 +158,9 @@ anonymous id** so the next person on this browser doesn't inherit the previous o
 A registered browser is then re-registered under the new id, which moves its push subscription
 off the previous person's contact — without that, they would keep receiving that person's pushes.
 In-app messages and the chat wait until that request has succeeded. Made offline, it is sent when the
-network is back or on the next page load; events are recorded and delivered as usual meanwhile. An
-`optOut()` made before it and not delivered yet goes first, so that it counts for the person who made it.
-
-The promise resolves once everything of the person is removed from this browser and the logout is
-stored. It does not wait for the server, so you can await it before leaving the page.
+network is back or on the next page load; events are recorded as usual meanwhile. An in-app message on
+screen closes without a reported dismissal, clicks and form answers not sent yet are dropped, and no
+`arsel.session_end` is sent. The promise waits for that request like [`identify()`](#identifyidentity) does.
 
 **Does not unsubscribe from push** — deliberately. The backend's opt-out is durable and
 non-resurrectable, so calling it on logout would permanently kill push on a shared machine.
@@ -179,9 +180,7 @@ does not undo it, and re-opt-in is an explicit, separate act on the backend. Wir
 notification-preferences UI, never to logout (that's [`reset()`](#reset)).
 
 Returns `false` when this browser never completed a push registration — there is nothing to
-revoke — or the request failed. The opt-out is stored first, so one that failed, or whose page closed
-too early, is sent when the network is back or on the next page load. Accepting `promptForPush()`
-before that takes it back.
+revoke — or the request failed.
 
 ---
 
@@ -228,7 +227,8 @@ without doing anything on a page where the organization shows no widget, or befo
 getAnonymousId(): Promise<string>
 ```
 
-The identity events carry before login. Rotated by `reset()`. Useful for correlating a browser
+The identity events carry before login. Changed by `reset()`, by `identify()` with another `externalId`, and
+once after an update. Useful for correlating a browser
 session with your own server-side logs.
 
 Not a user identifier — see [Identity](identity.md#the-two-ids-and-why-they-are-not-one-id).
@@ -242,12 +242,11 @@ flushNow(): Promise<void>
 ```
 
 Delivers everything queued now, instead of on the next natural drain. Resolves when the queue is
-empty or hits a retryable failure, or after about ten seconds when another tab is still sending: then
-events can still be queued, and go out once that tab is done. Useful before redirecting to an external payment page, and in
+empty or hits a retryable failure. Useful before redirecting to an external payment page, and in
 tests. Not needed in normal operation.
 
-Serialised: calling it while a drain is in flight returns that drain's promise, which then covers what
-was queued before the call.
+Serialised: calling it while a drain is in flight returns that drain's promise rather than starting a
+second one.
 
 ---
 

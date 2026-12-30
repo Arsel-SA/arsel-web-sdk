@@ -59,7 +59,8 @@ export function connectStream(): void {
 async function openStream(): Promise<void> {
   const asked = currentPerson();
   const device = await readDevice();
-  if (!device || !current().conversation) return;
+  const id = current().conversation?.id;
+  if (!device || !id) return;
   const ticket = await post<{ ticket: string }>(
     device.baseUrl,
     `${chatPath(device.clientKey)}/stream-ticket`,
@@ -67,7 +68,8 @@ async function openStream(): Promise<void> {
     deviceHeaders(device),
     true,
   );
-  if (asked !== currentPerson()) return;
+  // Another call may have opened one meanwhile.
+  if (stream || asked !== currentPerson() || current().conversation?.id !== id) return;
   if (ticket.result !== RESULT.success || !ticket.body?.ticket) {
     // A refused ticket counts like a dropped stream, or the widget would ask
     // for one every two seconds for as long as the page stays open.
@@ -84,6 +86,7 @@ async function openStream(): Promise<void> {
     void catchUp();
   };
   source.onmessage = (event: MessageEvent<string>) => {
+    if (stream !== source) return;
     try {
       handleFrame(JSON.parse(event.data) as StreamFrame);
     } catch {

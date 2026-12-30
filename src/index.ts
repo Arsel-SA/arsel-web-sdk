@@ -15,7 +15,6 @@ import type { ViewHandle } from './inapp-view';
 import { hasDeviceIdentity, reportInstall } from './install';
 import * as push from './push';
 import * as session from './session';
-import * as tabs from './tabs';
 import {
   KEYS,
   QUEUE,
@@ -24,6 +23,8 @@ import {
   externalId as storedExternalId,
   get,
   given,
+  noteLogin,
+  repairIdentity,
   rotateAnonymousId,
   set,
 } from './store';
@@ -52,8 +53,8 @@ let debug = false;
 let configError: string | null = null;
 
 /**
- * What a call changes or records here, one call after the other: `identify()` then `track()`, neither
- * awaited, must record the event for the new person. Never wait for the network inside.
+ * One call after the other: `identify()` then `track()`, neither awaited, must
+ * record the event for the new person. Never wait for the network inside.
  */
 let previousCall: Promise<unknown> = Promise.resolve();
 function inOrder<T>(run: () => Promise<T>): Promise<T> {
@@ -82,23 +83,6 @@ interface BufferedEvent {
 let preInitBuffer: BufferedEvent[] = [];
 let preInitOverflowWarned = false;
 
-function buffer(name: string, properties: EventProperties): void {
-  if (preInitBuffer.length < PRE_INIT_BUFFER_MAX) {
-    preInitBuffer.push({ name, properties, timestampMs: Date.now() });
-  } else if (!preInitOverflowWarned) {
-    preInitOverflowWarned = true;
-    console.warn(
-      `[arsel] more than ${PRE_INIT_BUFFER_MAX} events tracked before init() — dropping the rest. Call init() earlier.`,
-    );
-  }
-}
-
-/** An opt-out and a logout the server has not heard of. */
-function finishWhatIsLeft(): void {
-  void push.finishOptOut().catch(() => {});
-  void push.finishRebind().catch(() => {});
-}
-
 function attachFlushTriggers(): void {
   // The service worker relays the reserved arsel_iam_sync push. Inert today —
   // nothing on the backend emits it — but wired so the day it does, an open tab
@@ -115,8 +99,8 @@ function attachFlushTriggers(): void {
     window.addEventListener('online', () => {
       void flush().catch(() => {});
       void inapp.flushBeacons().catch(() => {});
-      finishWhatIsLeft();
-      void inapp.refresh().catch(() => {});
+      void push.finishRebind().catch(() => {});
+      void push.reloadSoon().catch(() => {});
     });
     // visibilitychange does not fire on a real close, and unload is unreliable
     // on mobile. pagehide is the one the browser actually guarantees.
@@ -129,8 +113,8 @@ function attachFlushTriggers(): void {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         void flush().catch(() => {});
-        // What a tab that was closed since had no time to send.
-        finishWhatIsLeft();
+        void push.finishRebind().catch(() => {});
+        void push.reloadSoon().catch(() => {});
         // Refresh is driven by visibility and the bundle's own TTL — never a
         // timer. The endpoint is throttled per org but not per device.
         void inapp.refresh().catch(() => {});
@@ -213,6 +197,8 @@ export function init(config: ArselConfig): Promise<void> {
     ]);
     // Before anonymousId() mints one, or every returning browser looks new.
     const alreadyInstalled = await hasDeviceIdentity();
+    // Before anything is recorded, so it all carries the same id.
+    await repairIdentity();
     await anonymousId();
     await reportInstall(alreadyInstalled);
 
@@ -224,18 +210,20 @@ export function init(config: ArselConfig): Promise<void> {
       await enqueue(event.name, event.properties, event.timestampMs);
     }
 
+    push.onReload(async (settled) => {
+      const [messages, thread] = await Promise.all([inapp.load(settled), chat.reload()]);
+      if (openHeld && messages) await openSession(settled);
+      return messages && thread;
+    });
+    void push.reloadSoon().catch(() => {});
+
     // Registration is opt-in: unconditionally registering would clobber a
     // PWA's own worker on the same scope and 404-spam events-only sites.
     if (config.serviceWorker === 'external') push.useExternal();
     else if (config.serviceWorkerPath) await push.register(config.serviceWorkerPath);
 
-    await tabs.watch(personChangedElsewhere);
-    push.onLateRebind(() => {
-      void push.finishOptOut().catch(() => {});
-      void inapp.load();
-    });
     const inAppOptions = resolveInAppOptions(config.inApp);
-    session.attach(inAppOptions ? inapp.onSessionOpen : undefined);
+    session.attach(inAppOptions ? () => void openSession() : undefined);
     attachFlushTriggers();
     // A background or prerendered page has not been *seen* — the session opens
     // on the visibilitychange (or prerenderingchange → visible) that follows.
@@ -252,13 +240,18 @@ export function init(config: ArselConfig): Promise<void> {
     // it to the minority who accept notifications.
     if (inAppOptions) {
       inapp.setRenderer(makeRenderer(inAppOptions));
-      if (await push.registerDevice()) {
+      // Every call waits for init(), and a change can take long to be confirmed.
+      const changing = await get<string>(KEYS.rebindPending);
+      const starting = (async () => {
+        if (!(await push.registerDevice())) return;
         await inapp.start(debug);
         // APP_OPEN must also fire for the direct onVisible() above, or it never
         // fires on the first page load of an already-visible page — which is
         // the majority of sessions.
-        if (visibleNow) inapp.onSessionOpen();
-      }
+        if (visibleNow) await openSession();
+      })();
+      if (changing) void starting.catch(() => {});
+      else await starting;
     }
 
     // The chat widget: one small config fetch, and nothing drawn unless the
@@ -276,10 +269,9 @@ export function init(config: ArselConfig): Promise<void> {
     // every other fire-and-forget call here: nothing awaits these, so a
     // rejection would reach the page as one the host cannot intercept.
     void flush().catch(() => {});
-    void push.finishOptOut().catch(() => {});
-    // A logout whose request never got through goes first. reconcile() is silent: it only
-    // acts if the org rotated its keys, and permission is already granted in that case.
-    void push.finishRebind().then(push.reconcile).catch(() => {});
+    // Silent: it only acts if the org rotated its keys, and permission is
+    // already granted in that case.
+    void push.finishRebind().then(push.sendOwedIdentity).then(push.reconcile).catch(() => {});
     log(`initialized (sdk ${SDK_VERSION})`);
   })();
   return ready;
@@ -309,17 +301,24 @@ export async function track(
     return;
   }
   if (!ready) {
-    buffer(trimmed, properties);
+    if (preInitBuffer.length >= PRE_INIT_BUFFER_MAX) {
+      if (!preInitOverflowWarned) {
+        preInitOverflowWarned = true;
+        console.warn(
+          `[arsel] more than ${PRE_INIT_BUFFER_MAX} events tracked before init() — dropping the rest. Call init() earlier.`,
+        );
+      }
+      return;
+    }
+    preInitBuffer.push({ name: trimmed, properties, timestampMs: Date.now() });
     return;
   }
   await ready;
   if (!started()) return;
-  await inOrder(async () => {
-    await enqueue(trimmed, properties);
-    // Post-init only. Replaying the pre-init buffer must not fire a burst of
-    // in-app triggers at start-up; APP_OPEN already covers that moment.
-    inapp.observe('CUSTOM_EVENT', trimmed, properties);
-  });
+  await inOrder(() => enqueue(trimmed, properties));
+  // Post-init only. Replaying the pre-init buffer must not fire a burst of
+  // in-app triggers at start-up; APP_OPEN already covers that moment.
+  inapp.observe('CUSTOM_EVENT', trimmed, properties);
 }
 
 /**
@@ -339,16 +338,9 @@ export async function screen(
     log('screen() called with a blank name — ignoring');
     return;
   }
-  if (!ready) {
-    buffer(SCREEN_EVENT, { ...properties, screen_name: trimmed });
-    return;
-  }
   await ready;
-  if (!started()) return;
-  await inOrder(async () => {
-    await enqueue(SCREEN_EVENT, { ...properties, screen_name: trimmed });
-    inapp.observe('SCREEN_VIEW', trimmed, properties);
-  });
+  await inOrder(() => enqueue(SCREEN_EVENT, { ...properties, screen_name: trimmed }));
+  inapp.observe('SCREEN_VIEW', trimmed, properties);
 }
 
 /**
@@ -393,28 +385,36 @@ export async function identify(identity: ArselIdentity): Promise<void> {
     log('identify() needs at least one of externalId, email or phoneNumber');
     return;
   }
-  let moved: Promise<void> | undefined;
+  let changed = false;
   await inOrder(async () => {
-    // Somebody else logs in without a logout in between: the same as a logout first. Carrying on would
-    // send the previous person's email with the new ID and leave this browser on their contact.
+    // Somebody else, without a logout in between: the same as a logout first.
     const previous = await storedExternalId();
-    if (externalId && previous && previous !== externalId) {
-      await forgetPerson();
-      moved = push.rebind().catch(() => {});
+    changed = Boolean(externalId && previous && previous !== externalId);
+    if (changed) {
+      await forgetPerson({
+        [KEYS.externalId]: externalId,
+        [KEYS.email]: email,
+        [KEYS.phoneNumber]: phoneNumber,
+      });
+    } else {
+      if (!previous) await noteLogin();
+      if (externalId) await set(KEYS.externalId, externalId);
+      if (email) await set(KEYS.email, email);
+      if (phoneNumber) await set(KEYS.phoneNumber, phoneNumber);
     }
-    if (externalId) await set(KEYS.externalId, externalId);
-    if (email) await set(KEYS.email, email);
-    if (phoneNumber) await set(KEYS.phoneNumber, phoneNumber);
 
     // Sent immediately rather than waiting for the next track(): the merge is
     // what the caller asked for, and deferring it leaves the two contacts split
     // until something unrelated happens to fire.
-    await enqueue(EVENT_IDENTIFY, {});
+    const event = await enqueue(EVENT_IDENTIFY, {});
+    if (externalId && previous !== externalId) await set(KEYS.reloadAfter, event);
+    // The cached bundle was resolved for whoever this browser was a moment ago.
+    await inapp.clearAudience();
   });
-  // The cached bundle was resolved for whoever this browser was a moment ago. Not awaited: a site may
-  // wait for this call before it leaves the page.
-  await inapp.clearAudience();
-  void inapp.load(moved);
+  void push.reloadSoon().catch(() => {});
+  await push.rebind(true).catch(() => {});
+  if (changed) void chat.resume().catch(() => {});
+  await inapp.load();
 }
 
 /**
@@ -430,36 +430,33 @@ export async function identify(identity: ArselIdentity): Promise<void> {
 export async function reset(): Promise<void> {
   await ready;
   if (!started()) return;
-  await inOrder(forgetPerson);
-  // The logout is stored, and finished by the next page when this one closes first. The messages after
-  // it, so they are those of the new anonymous contact.
-  void inapp.load(push.rebind());
+  await inOrder(() => forgetPerson());
+  // Before the messages are fetched, so they are those of the new anonymous contact.
+  await push.rebind(true).catch(() => {});
+  await inapp.load();
   log('identity reset');
 }
 
-/** Everything about the person that is stored here. No network, so nothing of theirs outlives this call. */
-async function forgetPerson(): Promise<void> {
-  tabs.announce(await rotateAnonymousId());
-  await clearMessages();
+let openHeld = false;
+
+/** Shows an app-open message, once those of the person are here: `settled`, or nothing is left to wait for. */
+async function openSession(settled = false): Promise<void> {
+  const waits = settled ? [] : await Promise.all([get(KEYS.rebindPending), get(KEYS.reloadAfter)]);
+  openHeld = !inapp.snapshot().bundleVersion || waits.some((due) => due !== null);
+  if (!openHeld && document.visibilityState === 'visible') inapp.onSessionOpen();
 }
 
-/** What this tab holds of the last person's messages. */
-async function clearMessages(): Promise<void> {
+/** Everything about the person that is stored or shown here, for `next`. No network, so nothing of it outlives this. */
+async function forgetPerson(next?: Record<string, string | undefined>): Promise<void> {
+  await inapp.dropBeacons();
+  await rotateAnonymousId(next);
   inapp.cancelPending();
-  // Nor may the next one's answers to a message on screen count for them.
   shown?.close('expired');
   shown = null;
   inapp.releaseActive();
   await inapp.clearAudience();
   // The next person on this browser must not see the previous one's thread.
   await chat.onReset();
-}
-
-/** Another tab logged out or signed somebody else in. */
-async function personChangedElsewhere(): Promise<void> {
-  await clearMessages();
-  // A hidden tab asks when it is looked at.
-  if (typeof document !== 'undefined' && document.visibilityState === 'visible') await inapp.load();
 }
 
 /**
@@ -469,17 +466,12 @@ async function personChangedElsewhere(): Promise<void> {
  * explicit, separate act on the backend.
  *
  * Returns false when this browser never completed a push registration (there
- * is nothing to revoke) or the request failed. A failed one is sent again when
- * the network is back or on the next page load, unless {@link promptForPush}
- * is accepted first.
+ * is nothing to revoke) or the request failed.
  */
 export async function optOut(): Promise<boolean> {
-  if (!started()) return false;
-  // Before init() is waited for: the page may close first.
-  await push.noteOptOut();
   await ready;
   if (!started()) return false;
-  const revoked = await push.finishOptOut();
+  const revoked = await push.optOut();
   log(revoked ? 'push opt-out recorded' : 'push opt-out not sent — no registration to revoke');
   return revoked;
 }
@@ -493,7 +485,6 @@ export async function optOut(): Promise<boolean> {
  * error: the contact and its events exist either way.
  */
 export async function promptForPush(): Promise<boolean> {
-  const asked = await push.lastOptOut();
   await ready;
   if (!started()) return false;
   if (!push.isSupported()) return false;
@@ -509,7 +500,7 @@ export async function promptForPush(): Promise<boolean> {
     log(`notification permission: ${permission}`);
     return false;
   }
-  return push.subscribe(asked);
+  return push.subscribe();
 }
 
 /**
@@ -528,7 +519,7 @@ export async function closeChat(): Promise<void> {
   chat.close();
 }
 
-/** The identity events carry before login. Rotated by {@link reset}. */
+/** The identity events carry before login. Changed by {@link reset} and by a change of person. */
 export async function getAnonymousId(): Promise<string> {
   await ready;
   return inOrder(anonymousId);

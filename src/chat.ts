@@ -26,6 +26,7 @@ import {
   withoutClientId,
 } from './chat-state';
 import { connectStream, disconnectStream, resetStream, startBurst } from './chat-stream';
+import { recoverSecret } from './push';
 import { KEYS, get, set, remove } from './store';
 import { RESULT, getJson, post } from './transport';
 import type { ChatOptions } from './types';
@@ -135,10 +136,7 @@ async function load(): Promise<void> {
   );
   publish({ config, online: config.online, identified });
   // A browser that already wrote once has a conversation to show and to listen on.
-  if (await get<string>(KEYS.deviceSecret)) {
-    await refreshSession();
-    if (current().conversation) connectStream();
-  }
+  await resume();
   watchReads();
   startProactive(config, showProactive);
 }
@@ -171,10 +169,24 @@ export async function open(): Promise<void> {
   if (opener && state.proactive?.display === 'teaser') {
     reportProactive(state.proactive.key, 'opened');
   }
-  if (!current().conversation && (await get<string>(KEYS.deviceSecret))) {
-    await refreshSession();
-    if (current().conversation) connectStream();
-  }
+  await resume();
+}
+
+/** Fetches the visitor's conversation, unless it is already here. */
+export async function resume(): Promise<void> {
+  if (!current().config || current().conversation || !(await get<string>(KEYS.deviceSecret))) return;
+  await refreshSession();
+  if (current().conversation) connectStream();
+}
+
+/** The conversation as the server has it now, which can be another one than before a login. True when it answered. */
+export async function reload(): Promise<boolean> {
+  if (!current().config || !(await get<string>(KEYS.deviceSecret))) return true;
+  const before = current().conversation?.id;
+  const answered = await refreshSession();
+  if (current().conversation?.id !== before) disconnectStream();
+  connectStream();
+  return answered;
 }
 
 export function close(): void {
@@ -280,8 +292,9 @@ export async function send(text: string, extra: SendExtra = {}): Promise<boolean
         }
       : null;
   showPending({ clientMessageId, kind: 'text', text: body, payload: tapped });
+  const asked = currentPerson();
   const device = await ensureDevice();
-  if (!device) return fail(clientMessageId);
+  if (!device || asked !== currentPerson()) return fail(clientMessageId);
   return deliver(device, clientMessageId, {
     text: body,
     ...(extra.option ? { option: extra.option } : {}),
@@ -309,13 +322,15 @@ export async function sendFile(file: File, retryOf?: string): Promise<FileRefusa
       { id: `local:${clientMessageId}`, name: file.name, contentType: file.type, size: file.size, url: null },
     ],
   });
+  const asked = currentPerson();
   const device = await ensureDevice();
-  if (!device) {
+  if (!device || asked !== currentPerson()) {
     fail(clientMessageId);
     return 'failed';
   }
   if (!inFlight.attachment) {
     const uploaded = await upload(device, file);
+    if (asked !== currentPerson()) return 'failed';
     if ('refusal' in uploaded) {
       fail(clientMessageId);
       return uploaded.refusal;
@@ -426,7 +441,7 @@ async function deliver(
 export async function submitLead(lead: ChatLead, requestId?: string): Promise<boolean> {
   const asked = currentPerson();
   const device = await ensureDevice();
-  if (!device) return false;
+  if (!device || asked !== currentPerson()) return false;
   const response = await post<{ identified: boolean }>(
     device.baseUrl,
     `${chatPath(device.clientKey)}/leads`,
@@ -539,10 +554,10 @@ function overQuota(clientMessageId: string): boolean {
 // The conversation
 // ---------------------------------------------------------------------------
 
-async function refreshSession(): Promise<void> {
+async function refreshSession(): Promise<boolean> {
   const asked = currentPerson();
   const device = await readDevice();
-  if (!device) return;
+  if (!device) return false;
   const response = await post<SessionResponse>(
     device.baseUrl,
     `${chatPath(device.clientKey)}/sessions`,
@@ -550,12 +565,15 @@ async function refreshSession(): Promise<void> {
     deviceHeaders(device),
     true,
   );
-  if (response.result !== RESULT.success || !response.body || asked !== currentPerson()) return;
+  if (asked !== currentPerson()) return false;
+  if (response.code === 404 && (await recoverSecret(device.deviceSecret))) return refreshSession();
+  if (response.result !== RESULT.success || !response.body) return response.result !== RESULT.retryable;
   const { online, conversation, messages } = response.body;
   // The proactive message stays shown until the visitor's line takes it to the server.
   const openerKey = pendingOpener;
   const opener = openerKey ? current().messages.filter((m) => m.id === openerId(openerKey)) : [];
   publish({ online, conversation, messages: mergeLines(messages, [...pendingLines(), ...opener]) });
+  return true;
 }
 
 function withAttachments(attachments: ChatAttachment[] | undefined): { attachments?: ChatAttachment[] } {
