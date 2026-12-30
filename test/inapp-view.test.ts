@@ -995,3 +995,29 @@ describe('in-app renderer', () => {
     });
   });
 });
+
+it('a message on screen is closed when the person changes, and counts as nobody\'s dismissal', async () => {
+  const sent: string[] = [];
+  const bundle = {
+    bundleVersion: 'v',
+    ttlSeconds: 900,
+    messages: [{ campaignId: 'c', messageId: 'of-a', layout: 'MODAL', content: { headline: 'Hi' }, trigger: { type: 'CUSTOM_EVENT', eventName: 'go' } }],
+  };
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    sent.push(`${url} ${String(init.body ?? '')}`);
+    return new Response(JSON.stringify(url.includes('/in-app/bundle') ? bundle : { deviceSecret: 's' }));
+  });
+  const sdk = await import('../src/index');
+  const inapp = await import('../src/inapp');
+  await sdk.init({ clientKey: 'pub_x', baseUrl: 'https://api.test', chat: false });
+  await sdk.track('go');
+  await vi.waitFor(() => expect(document.querySelector('[data-arsel-inapp]')).not.toBeNull());
+
+  await sdk.reset();
+
+  expect(document.querySelector('[data-arsel-inapp]')).toBeNull();
+  expect(inapp.isActive()).toBe(false);
+  await inapp.flushBeacons();
+  expect(sent.filter((s) => /dismiss/i.test(s))).toEqual([]);
+  vi.unstubAllGlobals();
+});

@@ -89,7 +89,7 @@ The SDK emits these itself. Your `track()` cannot create or overwrite them.
 | `arsel.app_installed` | the first time the SDK ever runs in this browser profile | `sdk_version`, `platform` |
 | `arsel.session_start` | a visit begins, or resumes after 30+ minutes away | — |
 | `arsel.session_end` | discovered on the **next** visit, backdated to when the page went away | `duration_seconds` |
-| `arsel.identify` | `identify()` supplied at least one identifier | — |
+| `arsel.identify` | `identify()` supplied at least one identifier, or the SDK registered a browser whose person is known | — |
 | `arsel.screen_view` | `screen()` was called | `screen_name`, plus whatever you passed |
 
 ## Installs

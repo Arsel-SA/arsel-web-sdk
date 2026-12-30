@@ -4,6 +4,7 @@ import {
   addEvent,
   allEvents,
   anonymousId,
+  externalId as storedExternalId,
   get,
   removeEvent,
 } from './store';
@@ -99,7 +100,7 @@ async function buildBody(
 ): Promise<string> {
   const [anon, externalId, email, phoneNumber] = await Promise.all([
     anonymousId(),
-    get<string>(KEYS.externalId),
+    storedExternalId(),
     get<string>(KEYS.email),
     get<string>(KEYS.phoneNumber),
   ]);
@@ -126,10 +127,11 @@ export async function enqueue(
   name: string,
   properties: EventProperties,
   timestampMs = Date.now(),
-): Promise<void> {
-  await addEvent(QUEUE.events, await buildBody(name, properties, timestampMs), crypto.randomUUID());
+): Promise<number> {
+  const id = await addEvent(QUEUE.events, await buildBody(name, properties, timestampMs), crypto.randomUUID());
   // Fire-and-forget: track() must not make the caller wait on the network.
   void flush().catch(() => {});
+  return id;
 }
 
 let inFlight: Promise<void> | null = null;

@@ -80,6 +80,7 @@ beforeEach(async () => {
   await store.set(store.KEYS.installationId, null);
   await store.set(store.KEYS.deviceSecret, null);
   await store.set(store.KEYS.subscriptionStatus, null);
+  await store.set(store.KEYS.endpoint, null);
 });
 
 describe('register', () => {
@@ -270,6 +271,7 @@ describe('rebind', () => {
     await store.set(store.KEYS.deviceSecret, 'ds-1');
     await store.set(store.KEYS.endpoint, endpoint);
     await store.set(store.KEYS.vapidKeyVersion, 1);
+    await store.rotateAnonymousId(); // a logout is what asks for a rebind
   }
 
   function registerBody(calls: Array<{ url: string; options?: RequestInit }>) {
@@ -321,15 +323,18 @@ describe('rebind', () => {
   });
 
   it('never downgrades a push-subscribed browser it cannot read the subscription of', async () => {
-    // Events-only init: no worker to ask. The in-app-only body would report
-    // NOT_DETERMINED and mark a granted device unreachable.
+    // Events-only init: no worker to ask. NOT_DETERMINED would mark a granted device
+    // unreachable, so the request says nothing about permission.
     stubBrowser(async () => fakeRegistration());
     const calls = stubApi();
     await seedRegistered('https://push.example/ep-1');
 
     await push.rebind();
 
-    expect(registerBody(calls)).toBeNull();
+    const body = registerBody(calls);
+    expect(body.anonymousId).toBe(await store.anonymousId());
+    expect(body).not.toHaveProperty('enablementStatus');
+    expect(body).not.toHaveProperty('endpoint');
   });
 });
 

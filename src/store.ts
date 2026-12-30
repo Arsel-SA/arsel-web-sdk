@@ -91,13 +91,51 @@ export function remove(key: string): Promise<unknown> {
   return tx(KV_STORE, 'readwrite', (s) => s.delete(key));
 }
 
+/** Read and write in one transaction, so no other tab gets in between. */
+function change<T>(key: string, write: (stored: T | undefined, s: IDBObjectStore) => void): Promise<unknown> {
+  return tx(KV_STORE, 'readwrite', (s) => {
+    const stored = s.get(key) as IDBRequest<T | undefined>;
+    stored.addEventListener('success', () => write(stored.result, s));
+    return stored;
+  });
+}
+
+/** The server's secret for `installationId`, unless this browser became another installation meanwhile. */
+export function setSecret(installationId: string, deviceSecret: string): Promise<unknown> {
+  return change<string>(KEYS.installationId, (current, s) => {
+    if (current === installationId) s.put(deviceSecret, KEYS.deviceSecret);
+  });
+}
+
+/** Both in one step: a reader must never see a new id with an old secret. */
+export function setInstallation(installationId: string, deviceSecret: string): Promise<unknown> {
+  return tx(KV_STORE, 'readwrite', (s) => {
+    s.delete(KEYS.renewing);
+    s.put(installationId, KEYS.installationId);
+    return s.put(deviceSecret, KEYS.deviceSecret);
+  });
+}
+
+/** True for one caller per `intervalMs`, whichever tab or page it is in. */
+export async function claimRenewal(intervalMs: number): Promise<boolean> {
+  let mine = false;
+  await change<number>(KEYS.renewedAt, (last, s) => {
+    const sinceMs = Date.now() - (last ?? 0);
+    // Negative: the clock was set back.
+    mine = sinceMs < 0 || sinceMs >= intervalMs;
+    if (mine) s.put(Date.now(), KEYS.renewedAt);
+  });
+  return mine;
+}
+
+/** The id of the new row. */
 export function addEvent(
   store: QueueStore,
   body: string,
   idempotencyKey = '',
-): Promise<unknown> {
+): Promise<number> {
   return tx(store, 'readwrite', (s) =>
-    s.add({ body, idempotencyKey, createdAtMs: Date.now() }),
+    s.add({ body, idempotencyKey, createdAtMs: Date.now() }) as IDBRequest<number>,
   );
 }
 
@@ -107,6 +145,10 @@ export function allEvents(store: QueueStore): Promise<PendingEvent[]> {
 
 export function removeEvent(store: QueueStore, id: number): Promise<unknown> {
   return tx(store, 'readwrite', (s) => s.delete(id));
+}
+
+export function clearEvents(store: QueueStore): Promise<unknown> {
+  return tx(store, 'readwrite', (s) => s.clear());
 }
 
 export function countEvents(store: QueueStore): Promise<number> {
@@ -134,6 +176,22 @@ export const KEYS = {
   phoneNumber: 'phone_number',
   installationId: 'installation_id',
   deviceSecret: 'device_secret',
+  /** When this browser last tried to become a new installation. */
+  renewedAt: 'renewed_at',
+  /** Id of a new installation the server has not answered for yet. */
+  renewing: 'renewing',
+  /** The anonymous id this browser still has to be registered with. */
+  rebindPending: 'rebind_pending',
+  /** `{ anonymousId, event }`: registered with that id, and the queued event that has to follow. */
+  rebindIdentity: 'rebind_identity',
+  /** The anonymous id to register again with at the next login. */
+  rebindAtLogin: 'rebind_at_login',
+  /** That a registration went out and the identity event has to follow. */
+  identityOwed: 'identity_owed',
+  /** Id of the queued identity event after which messages and chat are loaded again. */
+  reloadAfter: 'reload_after',
+  /** That {@link repairIdentity} ran. */
+  identityRepaired: 'identity_repaired',
   vapidKeyVersion: 'vapid_key_version',
   endpoint: 'endpoint',
   subscriptionStatus: 'subscription_status',
@@ -176,8 +234,79 @@ export async function anonymousId(): Promise<string> {
   return minted;
 }
 
-export async function rotateAnonymousId(): Promise<string> {
+export const given = (value?: string | null): string | undefined => (value?.trim() ? value : undefined);
+
+/** Who identify() named. An earlier version could store a blank one, which is nobody. */
+export async function externalId(): Promise<string | undefined> {
+  return given(await get<string>(KEYS.externalId));
+}
+
+const OF_THE_PERSON = [
+  KEYS.externalId,
+  KEYS.email,
+  KEYS.phoneNumber,
+  KEYS.sessionStartedAt,
+  KEYS.inAppBundle,
+  KEYS.rebindAtLogin,
+];
+
+/** One step, so a page that closes halfway leaves neither the last person's data nor `next` half stored. */
+export async function rotateAnonymousId(next: Record<string, string | undefined> = {}): Promise<string> {
   const minted = crypto.randomUUID();
-  await set(KEYS.anonymousId, minted);
+  await tx(KV_STORE, 'readwrite', (s) => {
+    for (const key of OF_THE_PERSON) s.delete(key);
+    for (const [key, value] of Object.entries(next)) if (value) s.put(value, key);
+    s.put(minted, KEYS.rebindPending);
+    return s.put(minted, KEYS.anonymousId);
+  });
   return minted;
+}
+
+/**
+ * Once per browser, for what an earlier version stored: it registers again with a new anonymous id. The
+ * person stays the same, so what identify() stored stays too. With nobody logged in, that waits for a login.
+ */
+export async function repairIdentity(): Promise<void> {
+  const minted = crypto.randomUUID();
+  await change<boolean>(KEYS.identityRepaired, (done, s) => {
+    if (done) return;
+    s.put(true, KEYS.identityRepaired);
+    const person = s.get(KEYS.externalId) as IDBRequest<string | undefined>;
+    const anonymous = s.get(KEYS.anonymousId) as IDBRequest<string | undefined>;
+    anonymous.onsuccess = () => {
+      if (!given(person.result)) {
+        if (anonymous.result) s.put(anonymous.result, KEYS.rebindAtLogin);
+        return;
+      }
+      s.put(minted, KEYS.anonymousId);
+      s.put(minted, KEYS.rebindPending);
+      s.delete(KEYS.inAppBundle);
+    };
+  });
+}
+
+/** The first login after the update. */
+export function noteLogin(): Promise<unknown> {
+  return change<string>(KEYS.rebindAtLogin, (id, s) => {
+    if (!id) return;
+    s.delete(KEYS.rebindAtLogin);
+    s.put(id, KEYS.rebindPending);
+  });
+}
+
+/** The load due after `event` is done, unless a newer one is due by now. */
+export function settleReload(event: number): Promise<unknown> {
+  return change<number>(KEYS.reloadAfter, (due, s) => {
+    if (due === event) s.delete(KEYS.reloadAfter);
+  });
+}
+
+/** The server confirmed a registration with `sent`. If the id changed meanwhile, it needs another one. */
+export function settleRebind(sent: string): Promise<unknown> {
+  return change<string>(KEYS.anonymousId, (current, s) => {
+    if (current === sent) {
+      s.delete(KEYS.rebindPending);
+      s.delete(KEYS.rebindIdentity);
+    } else s.put(current, KEYS.rebindPending);
+  });
 }

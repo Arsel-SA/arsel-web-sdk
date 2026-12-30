@@ -547,7 +547,8 @@ describe('in-app messaging', () => {
       expect(inapp.snapshot().messages).toBe(1);
 
       stubFetch(respond(200, bundle([], 'v2')));
-      await inapp.invalidateAudience();
+      await inapp.clearAudience();
+      await inapp.load();
 
       // Serving the previous person's bundle to a newly identified contact
       // shows them somebody else's message.
