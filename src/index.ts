@@ -97,7 +97,7 @@ function buffer(name: string, properties: EventProperties): void {
 
 /** A change of person and an opt-out the server has not heard of. */
 function finishWhatIsLeft(): void {
-  void push.finishRebind().then(push.finishOptOut).catch(() => {});
+  void push.finishRebind().then(() => push.finishOptOut()).catch(() => {});
 }
 
 function attachFlushTriggers(): void {
@@ -289,7 +289,7 @@ export function init(config: ArselConfig): Promise<void> {
     void flush().catch(() => {});
     // Silent: it only acts if the org rotated its keys, and permission is
     // already granted in that case.
-    void push.finishRebind().then(push.finishOptOut).then(push.sendOwedIdentity).then(push.reconcile).catch(() => {});
+    void push.finishRebind().then(() => push.finishOptOut()).then(push.sendOwedIdentity).then(push.reconcile).catch(() => {});
     log(`initialized (sdk ${SDK_VERSION})`);
   })();
   return ready;
@@ -470,11 +470,17 @@ async function forgetPerson(next?: Record<string, string | undefined>): Promise<
 /** Another tab logged out or signed somebody else in. */
 async function personChangedElsewhere(): Promise<void> {
   await clearShown();
-  // A hidden tab asks when it is looked at.
-  if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
-  void chat.resume().catch(() => {});
+  if (typeof document === 'undefined') return;
+  if (document.visibilityState !== 'visible') {
+    // Asks when it is looked at. In-app messages do so anyway.
+    document.addEventListener('visibilitychange', resumeChat, { once: true });
+    return;
+  }
+  resumeChat();
   await inapp.load();
 }
+
+const resumeChat = (): void => void chat.resume().catch(() => {});
 
 /** What this tab holds and shows of the last person. */
 async function clearShown(): Promise<void> {
@@ -493,22 +499,26 @@ async function clearShown(): Promise<void> {
  * registration of the same installation does not undo it. Re-opt-in is an
  * explicit, separate act on the backend.
  *
- * Returns false when this browser never completed a push registration (there
- * is nothing to revoke) or the request failed. A failed one is sent again when
- * the network is back or on the next page load, unless {@link promptForPush}
- * is accepted first.
+ * Returns false when this browser is not registered yet or the request failed.
+ * The opt-out is then kept and sent later, unless {@link promptForPush} is
+ * accepted first. After a logout it is dropped if the server refuses it or the
+ * device secret is lost.
  */
 export async function optOut(): Promise<boolean> {
   if (!started()) return false;
-  // Before init() is waited for: the page may close first.
+  // Before init() is waited for: the page may close first. Not awaited, so what is called next stays behind it.
   const id = crypto.randomUUID();
-  await push.noteOptOut(id);
+  void push.noteOptOut(id);
   await ready;
   if (!started()) return false;
-  // Again in its turn: after a reset() called before it, it is the next person's.
-  await inOrder(() => push.noteOptOut(id));
-  const revoked = await push.finishOptOut();
-  log(revoked ? 'push opt-out recorded' : 'push opt-out not sent — no registration to revoke');
+  await inOrder(async () => {
+    // Again in its turn: after a reset() called before it, it is the next person's.
+    // One that cannot be stored has to go before the person can change.
+    if (!(await push.noteOptOut(id))) await push.finishOptOut({ id });
+  });
+  await push.finishOptOut();
+  const revoked = push.sentOptOuts.has(id);
+  log(revoked ? 'push opt-out recorded' : 'push opt-out not sent yet');
   return revoked;
 }
 
@@ -517,8 +527,8 @@ export async function optOut(): Promise<boolean> {
  * on page load.
  *
  * Returns false when the user declines, the browser has no support, or the org
- * does not have the web channel switched on. Declining is a normal outcome, not an
- * error: the contact and its events exist either way.
+ * does not have the web channel switched on, or while an {@link optOut} stands. Declining
+ * is a normal outcome, not an error: the contact and its events exist either way.
  */
 export async function promptForPush(): Promise<boolean> {
   const asked = await push.waitingOptOut();

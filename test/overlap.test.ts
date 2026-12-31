@@ -48,6 +48,42 @@ describe('nothing waits forever', () => {
   });
 });
 
+it('a push registration whose answer was lost is still reached by optOut()', async () => {
+  const { sdk } = await pageOfA('never registered');
+  const online = globalThis.fetch;
+  let lost = false;
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    const answer = await online(url, init);
+    if (lost || !url.endsWith('/push/subscriptions')) return answer;
+    lost = true;
+    throw new TypeError('connection lost');
+  });
+  expect(await sdk.promptForPush()).toBe(false);
+  await sdk.optOut();
+  await quiet();
+
+  expect(lost).toBe(true);
+  expect(reachable()).toBe(false);
+});
+
+it('an opt-out after a logout the server failed to take is sent without a look at the tab', async () => {
+  const { sdk } = await pageOfA('registered with push');
+  const online = globalThis.fetch;
+  let down = true;
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) =>
+    down ? new Response('{}', { status: 503 }) : online(url, init));
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  await sdk.reset();
+  expect(await sdk.optOut()).toBe(false);
+  down = false;
+  for (let minutes = 0; minutes < 3; minutes += 1) {
+    vi.advanceTimersByTime(60_000);
+    await quiet();
+  }
+  await expectLastPerson();
+  expect(reachable()).toBe(false);
+});
+
 it('an opt-out while the permission prompt is open is the later word', async () => {
   const { sdk } = await pageOfA('never registered');
   let allow = (_: string): void => {};

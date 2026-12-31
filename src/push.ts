@@ -264,30 +264,56 @@ function registerSubscription(subscription: PushSubscription, keyVersion: number
 
 export const waitingOptOut = (): Promise<OptOut | null> => get<OptOut>(KEYS.optOut);
 
-/** Written down before anything is waited for, so closing the page does not lose it. */
-export const noteOptOut = (id: string): Promise<unknown> => set(KEYS.optOut, { id });
+/** Written down before anything is waited for, so closing the page does not lose it. False: the storage is full. */
+export async function noteOptOut(id: string): Promise<boolean> {
+  await set(KEYS.optOut, { id }).catch(() => {});
+  // A full storage can also undo a write that seemed to work.
+  return (await waitingOptOut().catch(() => null))?.id === id;
+}
+
+/** The opt-outs this page told the server about. */
+export const sentOptOuts = new Set<string>();
 
 /**
  * Durable opt-out, mirroring the Android SDK: the backend revocation is
  * non-resurrectable — a later register for this installation will not undo it.
  * Distinct from `reset()`, which never touches push.
  *
- * Tells the server about one it has not heard of. True when it took it.
+ * Tells the server about the one it has not heard of, or about `unsaved`, which could not be stored.
  */
-export async function finishOptOut(): Promise<boolean> {
+export async function finishOptOut(unsaved?: OptOut): Promise<void> {
+  const waiting = async () => unsaved ?? (await waitingOptOut());
   // Never registered: nothing to tell it.
-  if (!(await waitingOptOut()) || !(await get<string>(KEYS.installationId))) return false;
-  if (!(await finishRebind())) return false;
-  if (!(await get<string>(KEYS.deviceSecret)) && !(await registerDevice())) return false;
-  const wish = await waitingOptOut();
+  if (!(await waiting()) || !(await get<string>(KEYS.installationId))) return;
+  if (!(await finishRebind())) return;
+  if (!(await get<string>(KEYS.deviceSecret)) && !((await maySecretCome()) && (await registerDevice()))) return;
   const secret = await get<string>(KEYS.deviceSecret);
-  if (!wish || !secret) return false;
-  // Not in turn, since the page may be about to close. What is asked for next still comes after it.
+  if (!secret || (await sendBeforeNextTurn(await waiting())) !== 404) return;
+  // The person can have changed while the secret was replaced.
+  if (await recoverSecret(secret)) await sendBeforeNextTurn(await waiting());
+}
+
+/**
+ * Not in turn, since the page may be about to close. What is asked for next still comes after it.
+ * One whose person has left goes with the registration of the next one.
+ */
+async function sendBeforeNextTurn(wish: OptOut | null): Promise<number | null> {
+  if (!wish) return null;
+  if (wish.left) {
+    await finishRebind();
+    return null;
+  }
   const sending = sendOptOut(wish);
   lastTurn = Promise.all([lastTurn, sending]).catch(() => {});
-  const { result, code } = await sending;
-  if (code !== 404) return result === RESULT.success;
-  return (await recoverSecret(secret)) && (await sendOptOut(wish)).result === RESULT.success;
+  return (await sending).code;
+}
+
+/** Whether registering again can bring a secret now, or only after the hour a new installation waits for. */
+async function maySecretCome(): Promise<boolean> {
+  if (Date.now() < Math.max(refusedUntilMs, noSecretUntilMs)) return false;
+  const [renewing, last] = await Promise.all([get(KEYS.renewing), get<number>(KEYS.renewedAt)]);
+  const sinceMs = Date.now() - (last ?? 0);
+  return renewing !== null || sinceMs < 0 || sinceMs >= RENEW_INTERVAL_MS;
 }
 
 /** An opt-out counts for who made it, so it goes before this browser moves to the next person. */
@@ -322,8 +348,9 @@ async function sendOptOut({ id }: OptOut): Promise<Response> {
   // The browser keeps its PushSubscription — the revocation is server-side, and
   // the endpoint is what a later re-subscribe reuses. Recording the status is
   // what stops `isSubscribed()` reporting this browser as reachable.
-  await set(KEYS.subscriptionStatus, SUBSCRIPTION_REVOKED);
+  sentOptOuts.add(id);
   await dropOptOut(id);
+  await set(KEYS.subscriptionStatus, SUBSCRIPTION_REVOKED).catch(() => {}); // full storage
   return response;
 }
 
@@ -413,7 +440,9 @@ export async function isSubscribed(): Promise<boolean> {
  * In turn: `promptForPush()` racing `init()` must not post twice, which
  * would mint a second `deviceSecret` and strand the first.
  */
-export function registerDevice(): Promise<boolean> {
+export async function registerDevice(): Promise<boolean> {
+  // Not in turn: another tab may hold it, and init() waits for this.
+  if (await get<string>(KEYS.deviceSecret)) return true;
   return inTurn(async () => {
     // Already registered by a push subscription: that path mints the same
     // identifiers, and re-posting would be a pointless second write.
@@ -460,8 +489,9 @@ async function registerBrowser(
   keyVersion: number | null,
   refused?: string,
 ): Promise<Response<Registered>> {
-  if (!(await sendOptOutOfLast())) return noResponse();
+  // In this order: another tab may change the person in between.
   const anon = await anonymousId();
+  if (!(await sendOptOutOfLast())) return noResponse();
   let installationId = await get<string>(KEYS.installationId);
   if (!installationId) {
     installationId = crypto.randomUUID();
@@ -478,6 +508,8 @@ async function registerBrowser(
     if (answer.body?.deviceSecret) await set(KEYS.renewingSecret, answer.body.deviceSecret);
   }
   const statusBefore = await get<string>(KEYS.subscriptionStatus);
+  // Even without an answer the server may send pushes to it, and optOut() has to reach it.
+  if (subscription) await set(KEYS.endpoint, subscription.toJSON().endpoint ?? null);
   const response = await postRegistration(installationId, anon, subscription);
   if (response.result !== RESULT.success) return response;
 
@@ -485,7 +517,6 @@ async function registerBrowser(
   if (response.body?.deviceSecret) await setSecret(installationId, response.body.deviceSecret);
   if (subscription) {
     await set(KEYS.vapidKeyVersion, keyVersion);
-    await set(KEYS.endpoint, subscription.toJSON().endpoint ?? null);
     // An opt-out made meanwhile does not wait for this answer, and is newer.
     const optedOut = (await get<string>(KEYS.subscriptionStatus)) === SUBSCRIPTION_REVOKED &&
       statusBefore !== SUBSCRIPTION_REVOKED;
@@ -513,7 +544,7 @@ async function finish(
     (refused ? !(await accepted(refused))
       : Boolean(await get(KEYS.renewingSecret)) || (await claimRenewal(RENEW_INTERVAL_MS)));
   if (renews) await renewInstallation(anon, subscription);
-  else if (subscription !== undefined) await Promise.all([remove(KEYS.renewing), remove(KEYS.renewingSecret)]);
+  else if (subscription !== undefined) await dropRenewing();
   // Only a new secret is worth waiting for the delivery.
   if (renews || !changing) await sendIdentity(renews || refused !== undefined);
   await settleRebind(anon);
@@ -545,8 +576,10 @@ async function renewInstallation(anon: string, subscription: PushSubscription | 
   const { result, body, code } = await postRegistration(installationId, anon, subscription);
   const issued = body?.deviceSecret ?? secret;
   if (result === RESULT.success && issued) await setInstallation(installationId, issued);
-  else if (isAnswer(code)) await remove(KEYS.renewing);
+  else if (isAnswer(code)) await dropRenewing();
 }
+
+const dropRenewing = () => Promise.all([remove(KEYS.renewing), remove(KEYS.renewingSecret)]);
 
 /** Without one, the server may or may not have done what was asked. */
 const isAnswer = (code: number): boolean => code > 0 && code < 500;
@@ -690,6 +723,9 @@ async function registerAgain(refused?: string): Promise<Response<Registered>> {
   if (response.result === RESULT.permanent || response.code === 404) {
     refusedUntilMs = Date.now() + RENEW_INTERVAL_MS;
   }
+  if (response.result === RESULT.success && !(await get(KEYS.deviceSecret)) && !(await get(KEYS.renewing))) {
+    noSecretUntilMs = Date.now() + RENEW_INTERVAL_MS;
+  }
   return response;
 }
 
@@ -740,6 +776,8 @@ let nextRebind: Promise<void> | null = null;
 let askedAnew = false;
 
 let refusedUntilMs = 0;
+/** This browser is registered, and registering it again brings no secret. */
+let noSecretUntilMs = 0;
 /** As the server asked for, or after an error of its own, whatever sets off the next registration. */
 let waitUntilMs = 0;
 
@@ -763,7 +801,7 @@ function retryRebind(): void {
   failedRebinds += 1;
   rebindTimer ??= setTimeout(() => {
     rebindTimer = null;
-    void rebind().catch(() => {});
+    void rebind().then(() => finishOptOut()).catch(() => {});
   }, backoffMs(failedRebinds, Math.max(0, waitUntilMs - Date.now())));
 }
 

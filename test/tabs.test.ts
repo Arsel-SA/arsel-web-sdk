@@ -72,6 +72,43 @@ beforeEach(async () => {
 });
 
 describe('another tab', () => {
+  it('that logs out while this one is hidden: the next person gets their chat here, asked for once', async () => {
+    const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    vi.stubGlobal('document', document);
+    vi.stubGlobal('window', new EventTarget());
+    const { state, other } = await twoTabs();
+    document.visibilityState = 'hidden';
+    await other.reset();
+    await vi.waitFor(() => expect(state.current().messages).toHaveLength(0));
+    await wait();
+    calls = [];
+    const look = async (visibilityState: string) => {
+      document.visibilityState = visibilityState;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await wait();
+    };
+    await look('visible');
+    expect(sentTo('/chat/sessions')).toHaveLength(1);
+    await look('hidden');
+    await look('visible');
+    expect(sentTo('/chat/sessions')).toHaveLength(1);
+  });
+
+  it('that logs out is noticed when this page comes back from the back-forward cache', async () => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const window = new EventTarget();
+    vi.stubGlobal('window', window);
+    respond = forA;
+    const { inapp, other } = await twoTabs();
+    window.dispatchEvent(new Event('pagehide'));
+    await other.reset();
+    expect(inapp.snapshot().messages).toBe(1);
+
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+
+    await vi.waitFor(() => expect(inapp.snapshot().messages).toBe(0));
+  });
+
   /** A second page over the same storage. The first keeps its own modules. */
   async function twoTabs(): Promise<{ inapp: typeof import('../src/inapp'); state: typeof import('../src/chat-state'); other: Sdk }> {
     await page({ inApp: true });
@@ -258,6 +295,7 @@ describe('a new installation', () => {
     expect(await store.get(store.KEYS.deviceSecret)).toBe(secrets.get(id));
     expect(pushesTo).toBe(id);
     expect(await store.get(store.KEYS.renewing)).toBeNull();
+    expect(await store.get(store.KEYS.renewingSecret)).toBeNull();
   };
 
   it('made by one of two tabs that recover together gets the pushes', async () => {

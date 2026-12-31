@@ -346,7 +346,8 @@ describe('optOut', () => {
     await store.set(store.KEYS.deviceSecret, 'ds-1');
 
     await push.noteOptOut('x');
-    expect(await push.finishOptOut()).toBe(true);
+    await push.finishOptOut();
+    expect(push.sentOptOuts.has('x')).toBe(true);
 
     const call = calls.find((c) => c.url.endsWith('/push/subscriptions/unsubscribe'))!;
     expect(call).toBeTruthy();
@@ -362,7 +363,8 @@ describe('optOut', () => {
     const calls = stubApi();
 
     await push.noteOptOut('x');
-    expect(await push.finishOptOut()).toBe(false);
+    await push.finishOptOut();
+    expect(push.sentOptOuts.has('x')).toBe(false);
     expect(calls).toHaveLength(0);
   });
 });

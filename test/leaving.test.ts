@@ -8,6 +8,7 @@ const REGISTER = '/push/subscriptions';
 const never = () => new Promise<Response>(() => {});
 const json = (status: number, value: unknown = {}) => new Response(JSON.stringify(value), { status });
 
+type Sdk = typeof import('../src/index');
 type Answer = (path: string, body: Record<string, unknown>) => Response | Promise<Response>;
 let store: typeof import('../src/store');
 let locks: Locks;
@@ -383,6 +384,208 @@ it('a request without an answer does not hold the event queue', async () => {
   vi.mocked(Date.now).mockRestore();
   expect(sentTo('/v1/events/send').map((c) => c.body.event)).toEqual(['a', 'a']);
   expect(await store.countEvents(store.QUEUE.events)).toBe(0);
+});
+
+/** Whom the server had this browser registered with when it took each opt-out. */
+function countedFor(answer: Answer = () => json(200, { status: 'ACTIVE' })): unknown[] {
+  let person: unknown = 'of-a';
+  const counted: unknown[] = [];
+  respond = async (path, body) => {
+    const response = await answer(path, body);
+    if (path.endsWith(REGISTER) && response.ok) person = body.anonymousId;
+    if (path.endsWith('/unsubscribe') && response.ok) counted.push(person);
+    return response;
+  };
+  return counted;
+}
+
+describe('optOut() and a change of person right after it', () => {
+  it.each([
+    ['reset()', 'during init()', (sdk: Sdk) => sdk.reset()],
+    ['reset()', 'after init()', (sdk: Sdk) => sdk.reset()],
+    ['identify()', 'during init()', (sdk: Sdk) => sdk.identify({ externalId: 'B' })],
+    ['identify()', 'after init()', (sdk: Sdk) => sdk.identify({ externalId: 'B' })],
+  ])('%s %s, neither awaited: it counts for the first one, and says so', async (_, when, change) => {
+    await store.set(store.KEYS.externalId, 'A');
+    const counted = countedFor();
+    const { sdk, ready } = await page();
+    if (when === 'after init()') await ready;
+    const optedOut = sdk.optOut();
+    await Promise.all([ready, change(sdk)]);
+
+    expect(await optedOut).toBe(true);
+    expect(new Set(counted)).toEqual(new Set(['of-a']));
+    expect(await store.get(store.KEYS.rebindPending)).toBeNull();
+  });
+
+  it.each(['/unsubscribe', REGISTER])('while a refused secret is replaced, at %s: it is not sent for the next one', async (at) => {
+    const { sdk, ready } = await page();
+    await ready;
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let reached = false;
+    let sent = 0;
+    const counted = countedFor(async (path, body) => {
+      if (path.endsWith(at) && !reached) {
+        reached = true;
+        await held;
+      }
+      // A second one would arrive after the registration of the next person.
+      if (path.endsWith('/unsubscribe') && body.installationId !== 'inst' && (sent += 1) > 1) {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      if (path.endsWith(REGISTER)) return json(200, body.installationId === 'inst' ? {} : { deviceSecret: 'new' });
+      return json(path.includes('/in-app/bundle') || body.installationId === 'inst' ? 404 : 200);
+    });
+    const optedOut = sdk.optOut();
+    await vi.waitFor(() => expect(reached).toBe(true));
+    const left = sdk.reset();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+    await Promise.all([optedOut, left]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(counted.filter((person) => person !== 'of-a')).toEqual([]);
+  });
+
+  it('in another tab, while this one registers: it still counts for the first one', async () => {
+    const { ready, push } = await page();
+    await ready;
+    await new Promise((resolve) => setTimeout(resolve, 50)); // what init() left running reads it too
+    await store.remove(store.KEYS.deviceSecret);
+    await push.noteOptOut('x');
+    const counted = countedFor((path) => json(200, path.endsWith(REGISTER) ? { deviceSecret: 'new' } : {}));
+    const get = IDBObjectStore.prototype.get;
+    let changed: Promise<unknown> | null = null;
+    vi.spyOn(IDBObjectStore.prototype, 'get').mockImplementation(function (this: IDBObjectStore, key) {
+      const request = get.call(this, key);
+      if (key === store.KEYS.optOut) {
+        request.addEventListener('success', () => (changed ??= store.rotateAnonymousId()));
+      }
+      return request;
+    });
+    try {
+      await push.registerDevice();
+      await changed;
+    } finally {
+      vi.restoreAllMocks();
+    }
+    await push.finishRebind();
+    await push.finishOptOut();
+
+    expect(changed).not.toBeNull();
+    expect(counted).toEqual(['of-a']);
+  });
+});
+
+describe('with the storage full', () => {
+  /** Every write is undone, as a browser does when it finds out at the end. */
+  function fill(): () => void {
+    const spies = (['put', 'add'] as const).map((method) => {
+      const write = IDBObjectStore.prototype[method];
+      return vi.spyOn(IDBObjectStore.prototype, method).mockImplementation(function (this: IDBObjectStore, ...args) {
+        const request = write.apply(this, args);
+        const { transaction } = this;
+        request.addEventListener('success', () => transaction.abort());
+        return request;
+      });
+    });
+    return () => spies.forEach((spy) => spy.mockRestore());
+  }
+
+  it('optOut() is sent all the same', async () => {
+    const { sdk, ready } = await page();
+    await ready;
+    const free = fill();
+    try {
+      expect(await sdk.optOut()).toBe(true);
+    } finally {
+      free();
+    }
+    expect(sentTo('/unsubscribe')).toHaveLength(1);
+  });
+
+  it('events are sent, and repeated as they were', async () => {
+    const { ready, events } = await page();
+    await ready;
+    await events.flush();
+    const online = respond;
+    const offline = () => Promise.reject(new TypeError('offline'));
+    respond = offline;
+    await store.addEvent(store.QUEUE.events, '{"event":"a"}', 'k1');
+    calls = [];
+    const free = fill();
+    try {
+      await events.flush();
+    } finally {
+      free();
+    }
+    await store.addEvent(store.QUEUE.events, '{"event":"b"}', 'k2');
+    events.resetRetryPacing();
+    respond = online;
+    await events.flush();
+
+    expect(sentTo('/v1/events/send').map((c) => c.body.event)).toEqual(['a', 'a', 'b']);
+    expect(await store.countEvents(store.QUEUE.events)).toBe(0);
+  });
+});
+
+it('init() of a registered browser does not wait for a tab that holds the lock', async () => {
+  locks.mode = 'stuck';
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const { ready } = await page({ inApp: true });
+  const turns = async () => {
+    for (let i = 0; i < 300; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    return 'waits';
+  };
+  expect(await Promise.race([ready.then(() => 'done'), turns()])).toBe('done');
+});
+
+it.each(['/sw.js', undefined])('while no new secret is to be had, looking again asks for none (worker: %s)', async (serviceWorkerPath) => {
+  const window = new EventTarget();
+  vi.stubGlobal('window', window);
+  await store.remove(store.KEYS.deviceSecret);
+  await store.set(store.KEYS.externalId, 'A');
+  if (serviceWorkerPath) await store.set(store.KEYS.renewedAt, Date.now());
+  const { sdk, ready } = await page({ serviceWorkerPath });
+  await ready;
+  expect(await sdk.optOut()).toBe(false);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // A page that cannot read the subscription has to ask to find out.
+  if (serviceWorkerPath) expect(sentTo(REGISTER)).toHaveLength(0);
+  calls = [];
+  for (let i = 0; i < 3; i += 1) {
+    window.dispatchEvent(new Event('online'));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  expect(calls.map((c) => c.path)).toEqual([]);
+});
+
+it('an opt-out does not wait for the hour when a new installation has no answer yet', async () => {
+  await store.remove(store.KEYS.deviceSecret);
+  await store.set(store.KEYS.renewing, 'next');
+  await store.set(store.KEYS.renewedAt, Date.now());
+  respond = (path, body) =>
+    json(200, path.endsWith(REGISTER) && body.installationId === 'next' ? { deviceSecret: 'of-next' } : {});
+  const { sdk } = await page();
+  expect(await sdk.optOut()).toBe(true);
+  expect(sentTo('/unsubscribe')[0]!.body.installationId).toBe('next');
+});
+
+it('a new installation the server refuses leaves no secret behind for the next one', async () => {
+  await store.remove(store.KEYS.deviceSecret);
+  await store.set(store.KEYS.renewing, 'next');
+  await store.set(store.KEYS.renewingSecret, 'of-next');
+  const online = respond;
+  respond = (path, body) =>
+    path.endsWith(REGISTER) && body.installationId === 'next' && body.endpoint ? json(400) : online(path, body);
+  const { ready, push } = await page();
+  await ready;
+  await push.registerDevice();
+
+  expect(sentTo(REGISTER).at(-1)!.body.installationId).toBe('next');
+  expect(await store.get(store.KEYS.renewing)).toBeNull();
+  expect(await store.get(store.KEYS.renewingSecret)).toBeNull();
 });
 
 describe('screen()', () => {
