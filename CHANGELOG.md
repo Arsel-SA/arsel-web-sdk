@@ -29,7 +29,8 @@ No public function changed, so existing code builds as it is.
   it on your server, send `(await Arsel.diagnostics()).installationId` again on each visit.
 - **A blank `externalId` counts as not given.** *To upgrade:* call `reset()` to log somebody out.
 - **An `optOut()` that could not be sent is kept** and sent when the network is back or on the next page
-  load. It still returns `false`. An accepted `promptForPush()` takes it back.
+  load. It still returns `false`. An accepted `promptForPush()` takes it back. After a logout it is dropped
+  if the server refuses it or the device secret is lost.
 - **A logout or change of person in one tab reaches the other open tabs:** they take the last person's
   in-app message and chat away too.
 - **`screen()` follows the rules of `track()`:** before `init()` it is kept and sent later, after a refused
@@ -105,10 +106,6 @@ No public function changed, so existing code builds as it is.
   answer came and more events followed.
 - **A request without an answer held up everything behind it.** It is now given up after 30 seconds and
   tried again later.
-- **Two tabs registering the browser again at once could leave push on after `optOut()`.** They now take
-  turns.
-- **A new device secret was thrown away when it came with the second try,** which kept in-app messages and
-  the chat off for up to an hour.
 - **A batch of events over 64 KiB blocked the queue.** Browsers refuse `keepalive` requests of that size, so
   it is sent without.
 

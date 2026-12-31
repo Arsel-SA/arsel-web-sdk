@@ -181,8 +181,9 @@ notification-preferences UI, never to logout (that's [`reset()`](#reset)).
 
 Returns `false` when this browser is not registered yet, or the request failed. The opt-out is then kept
 and sent once the browser is registered and the network is back, or on a later page load. If the browser
-needs a new device secret first, that can take up to an hour. Until then the SDK does not subscribe the browser again by itself; an accepted
-[`promptForPush()`](#promptforpush) takes the opt-out back.
+needs a new device secret first, that can take up to an hour. Until then the SDK does not subscribe the
+browser again by itself; an accepted [`promptForPush()`](#promptforpush) takes the opt-out back. After a
+logout, an opt-out that was not sent yet is dropped if the server refuses it or the device secret is lost.
 
 ---
 
@@ -195,8 +196,9 @@ promptForPush(): Promise<boolean>
 Requests notification permission and subscribes. **Call from a click**, never on page load.
 
 Returns `true` only if permission was granted *and* the subscription registered with Arsel.
-`false` means: the user declined, the browser doesn't support push, or the org's web channel isn't
-configured. None of those are errors.
+`false` means: the user declined, the browser doesn't support push, the org's web channel isn't
+configured, or an [`optOut()`](#optout) stands, including one made before the first registration and sent
+since. None of those are errors.
 
 The service worker is verified **before** the prompt: a missing `serviceWorkerPath`, a failed
 registration, or a worker that never activates fails fast with a `console.error` saying why,
