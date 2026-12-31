@@ -31,6 +31,8 @@ No public function changed, so existing code builds as it is.
 - **An `optOut()` that could not be sent is kept** and sent when the network is back or on the next page
   load. It still returns `false`. An accepted `promptForPush()` takes it back. After a logout it is dropped
   if the server refuses it or the device secret is lost.
+- **`optOut()` counts in a browser that was never registered.** It is sent after the first registration, and
+  a later `promptForPush()` returns `false`.
 - **A logout or change of person in one tab reaches the other open tabs:** they take the last person's
   in-app message and chat away too.
 - **`screen()` follows the rules of `track()`:** before `init()` it is kept and sent later, after a refused
