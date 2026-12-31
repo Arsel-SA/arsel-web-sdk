@@ -266,12 +266,18 @@ async function drain(): Promise<void> {
     }
     // Success or permanent: either way it is settled. A 4xx will never
     // succeed on a retry, and holding it would wedge everything behind it.
+    try {
+      await removeEvents(QUEUE.events, batch[batch.length - 1]!.id!);
+    } catch {
+      // A disk too full to delete from: the same batch comes again, so not at once.
+      scheduleRetry(null);
+      return;
+    }
     if (response.result === RESULT.success) {
       // A batch landed, so the backend is taking traffic again.
       noteDelivered();
     } else {
       reportPermanentDrop(items, response.code, response.body);
     }
-    await removeEvents(QUEUE.events, batch[batch.length - 1]!.id!);
   }
 }

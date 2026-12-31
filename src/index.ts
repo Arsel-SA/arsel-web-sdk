@@ -95,11 +95,6 @@ function buffer(name: string, properties: EventProperties): void {
   }
 }
 
-/** A change of person and an opt-out the server has not heard of. */
-function finishWhatIsLeft(): void {
-  void push.finishRebind().then(() => push.finishOptOut()).catch(() => {});
-}
-
 function attachFlushTriggers(): void {
   // The service worker relays the reserved arsel_iam_sync push. Inert today —
   // nothing on the backend emits it — but wired so the day it does, an open tab
@@ -116,7 +111,7 @@ function attachFlushTriggers(): void {
     window.addEventListener('online', () => {
       void flush().catch(() => {});
       void inapp.flushBeacons().catch(() => {});
-      finishWhatIsLeft();
+      void push.finishWhatIsLeft().catch(() => {});
       void push.reloadSoon().catch(() => {});
     });
     // visibilitychange does not fire on a real close, and unload is unreliable
@@ -130,7 +125,7 @@ function attachFlushTriggers(): void {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         void flush().catch(() => {});
-        finishWhatIsLeft();
+        void push.finishWhatIsLeft().catch(() => {});
         void push.reloadSoon().catch(() => {});
         // Refresh is driven by visibility and the bundle's own TTL — never a
         // timer. The endpoint is throttled per org but not per device.
@@ -289,7 +284,7 @@ export function init(config: ArselConfig): Promise<void> {
     void flush().catch(() => {});
     // Silent: it only acts if the org rotated its keys, and permission is
     // already granted in that case.
-    void push.finishRebind().then(() => push.finishOptOut()).then(push.sendOwedIdentity).then(push.reconcile).catch(() => {});
+    void push.finishWhatIsLeft().then(push.sendOwedIdentity).then(push.reconcile).catch(() => {});
     log(`initialized (sdk ${SDK_VERSION})`);
   })();
   return ready;
@@ -452,6 +447,8 @@ export async function reset(): Promise<void> {
 }
 
 let openHeld = false;
+/** How often this page changed the person. */
+let changesHere = 0;
 
 /** Shows an app-open message, once those of the person are here: `settled`, or nothing is left to wait for. */
 async function openSession(settled = false): Promise<void> {
@@ -464,6 +461,7 @@ async function openSession(settled = false): Promise<void> {
 async function forgetPerson(next?: Record<string, string | undefined>): Promise<void> {
   await inapp.dropBeacons();
   tabs.announce(await rotateAnonymousId(next));
+  changesHere += 1;
   await clearShown();
 }
 
@@ -505,21 +503,37 @@ async function clearShown(): Promise<void> {
  * device secret is lost.
  */
 export async function optOut(): Promise<boolean> {
-  if (!started()) return false;
+  const call = optOutOnce();
+  newestOptOut = call;
+  const { sent, person } = await call;
+  if (sent || newestOptOut === call) return sent;
+  // A newer call of the same person took its place.
+  const newer = await newestOptOut;
+  return newer.person === person && newer.sent;
+}
+
+let newestOptOut: ReturnType<typeof optOutOnce> | null = null;
+
+async function optOutOnce(): Promise<{ sent: boolean; person: string | null }> {
+  if (!started()) return { sent: false, person: null };
   // Before init() is waited for: the page may close first. Not awaited, so what is called next stays behind it.
   const id = crypto.randomUUID();
-  void push.noteOptOut(id);
+  const changesBefore = changesHere;
+  const noted = push.noteOptOut(id);
   await ready;
-  if (!started()) return false;
-  await inOrder(async () => {
-    // Again in its turn: after a reset() called before it, it is the next person's.
-    // One that cannot be stored has to go before the person can change.
-    if (!(await push.noteOptOut(id))) await push.finishOptOut({ id });
+  if (!started()) return { sent: false, person: null };
+  const person = await inOrder(async () => {
+    // Again only after a reset() called before it, when it is the next person's. Another tab may have sent it
+    // or taken it back by now. One that cannot be stored has to go before the person can change.
+    if (!(await noted) || changesBefore !== changesHere) {
+      if (!(await push.noteOptOut(id))) await push.finishOptOut({ id });
+    }
+    return anonymousId();
   });
   await push.finishOptOut();
-  const revoked = push.sentOptOuts.has(id);
-  log(revoked ? 'push opt-out recorded' : 'push opt-out not sent yet');
-  return revoked;
+  const sent = push.sentOptOuts.has(id);
+  log(sent ? 'push opt-out recorded' : 'push opt-out not sent yet');
+  return { sent, person };
 }
 
 /**

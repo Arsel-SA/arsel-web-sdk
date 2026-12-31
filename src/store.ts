@@ -77,6 +77,16 @@ function tx<T>(
   );
 }
 
+/** For a write that must not only seem to work: a full disk can undo it at the end. */
+async function toTheEnd(store: string, run: (s: IDBObjectStore) => unknown): Promise<void> {
+  const writing = (await openDb()).transaction(store, 'readwrite');
+  return new Promise((resolve, reject) => {
+    writing.oncomplete = () => resolve();
+    writing.onabort = () => reject(writing.error);
+    run(writing.objectStore(store));
+  });
+}
+
 export function get<T>(key: string): Promise<T | null> {
   return tx<T | undefined>(KV_STORE, 'readonly', (s) => s.get(key)).then(
     (v) => v ?? null,
@@ -175,8 +185,8 @@ export async function nextBatch(max: number): Promise<PendingEvent[]> {
 }
 
 /** Up to and including `lastId`, in one step: half a batch would get another key. */
-export function removeEvents(store: QueueStore, lastId: number): Promise<unknown> {
-  return tx(store, 'readwrite', (s) => s.delete(IDBKeyRange.upperBound(lastId)));
+export function removeEvents(store: QueueStore, lastId: number): Promise<void> {
+  return toTheEnd(store, (s) => s.delete(IDBKeyRange.upperBound(lastId)));
 }
 
 export function removeEvent(store: QueueStore, id: number): Promise<unknown> {
@@ -350,6 +360,9 @@ export interface OptOut {
   id: string;
   left?: boolean;
 }
+
+/** Rejects when it could not be stored. */
+export const saveOptOut = (id: string): Promise<void> => toTheEnd(KV_STORE, (s) => s.put({ id }, KEYS.optOut));
 
 /** Not when the user said something else since. True when it was this one. */
 export async function dropOptOut(id: string | undefined): Promise<boolean> {

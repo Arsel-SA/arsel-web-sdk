@@ -530,6 +530,105 @@ describe('with the storage full', () => {
   });
 });
 
+it('with not even room to delete, sent events are repeated only after a pause', async () => {
+  const { ready, events } = await page();
+  await ready;
+  await events.flush();
+  await store.addEvent(store.QUEUE.events, '{"event":"a"}', 'k1');
+  calls = [];
+  const remove = IDBObjectStore.prototype.delete;
+  const spy = vi.spyOn(IDBObjectStore.prototype, 'delete').mockImplementation(function (this: IDBObjectStore, key) {
+    const request = remove.call(this, key);
+    const { transaction } = this;
+    request.addEventListener('success', () => transaction.abort());
+    return request;
+  });
+  try {
+    void events.flush().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await events.flush();
+  } finally {
+    spy.mockRestore();
+  }
+  expect(sentTo('/v1/events/send')).toHaveLength(1);
+
+  events.resetRetryPacing();
+  await events.flush();
+  expect(sentTo('/v1/events/send')).toHaveLength(2);
+  expect(await store.countEvents(store.QUEUE.events)).toBe(0);
+});
+
+describe('optOut() on a page that is still starting', () => {
+  /** Called there, and written down, before `elsewhere` happens in another tab. */
+  async function slowly(elsewhere: (sdk: Sdk) => Promise<unknown>): Promise<unknown[]> {
+    const counted = countedFor((path) =>
+      json(200, path.endsWith('/config') ? { vapidPublicKey: 'AQIDBA', keyVersion: 1 } : { status: 'ACTIVE' }));
+    const { register } = navigator.serviceWorker;
+    let go = (): void => {};
+    const held = new Promise<void>((resolve) => (go = resolve));
+    Object.assign(navigator.serviceWorker, { register: () => held.then(() => register('/sw.js')) });
+    const { sdk } = await page();
+    const optedOut = sdk.optOut();
+    await vi.waitFor(async () => expect(await store.get(store.KEYS.optOut)).not.toBeNull());
+    Object.assign(navigator.serviceWorker, { register });
+    const other = await page();
+    await other.ready;
+    await elsewhere(other.sdk);
+    go();
+    await optedOut;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return counted;
+  }
+
+  it('counts for the first person only, when another tab logs out meanwhile', async () => {
+    expect(new Set(await slowly((sdk) => sdk.reset()))).toEqual(new Set(['of-a']));
+  });
+
+  it('is taken back by a yes in another tab meanwhile', async () => {
+    let sentBefore = 0;
+    await slowly(async (sdk) => {
+      expect(await sdk.promptForPush()).toBe(true);
+      sentBefore = sentTo('/unsubscribe').length;
+    });
+    expect(sentTo('/unsubscribe')).toHaveLength(sentBefore);
+  });
+});
+
+it('two quick optOut() calls both say that it worked, but not for another person', async () => {
+  const { sdk, ready } = await page();
+  await ready;
+  expect(await Promise.all([sdk.optOut(), sdk.optOut()])).toEqual([true, true]);
+
+  let person: unknown = 'of-a';
+  respond = (path, body) => {
+    if (path.endsWith(REGISTER)) person = body.anonymousId;
+    return json(path.endsWith('/unsubscribe') && person === 'of-a' ? 400 : 200);
+  };
+  expect(await Promise.all([sdk.optOut(), sdk.reset(), sdk.optOut()])).toEqual([false, undefined, true]);
+});
+
+it('a late logout with an opt-out waiting is tried once at a time', async () => {
+  const window = new EventTarget();
+  vi.stubGlobal('window', window);
+  const { sdk, ready } = await page();
+  await ready;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  respond = () => Promise.reject(new TypeError('offline'));
+  await sdk.reset();
+  await sdk.optOut();
+  const turns = async () => {
+    for (let i = 0; i < 200; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  await turns();
+  for (const again of [() => vi.advanceTimersByTime(8 * 60_000), () => window.dispatchEvent(new Event('online'))]) {
+    calls = [];
+    again();
+    await turns();
+    expect(sentTo(REGISTER)).toHaveLength(1);
+  }
+});
+
 it('init() of a registered browser does not wait for a tab that holds the lock', async () => {
   locks.mode = 'stuck';
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });

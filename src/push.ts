@@ -8,6 +8,7 @@ import {
   anonymousId,
   claimRenewal,
   dropOptOut,
+  saveOptOut,
   externalId,
   get,
   remove,
@@ -265,10 +266,8 @@ function registerSubscription(subscription: PushSubscription, keyVersion: number
 export const waitingOptOut = (): Promise<OptOut | null> => get<OptOut>(KEYS.optOut);
 
 /** Written down before anything is waited for, so closing the page does not lose it. False: the storage is full. */
-export async function noteOptOut(id: string): Promise<boolean> {
-  await set(KEYS.optOut, { id }).catch(() => {});
-  // A full storage can also undo a write that seemed to work.
-  return (await waitingOptOut().catch(() => null))?.id === id;
+export function noteOptOut(id: string): Promise<boolean> {
+  return saveOptOut(id).then(() => true, () => false);
 }
 
 /** The opt-outs this page told the server about. */
@@ -801,9 +800,17 @@ function retryRebind(): void {
   failedRebinds += 1;
   rebindTimer ??= setTimeout(() => {
     rebindTimer = null;
-    void rebind().then(() => finishOptOut()).catch(() => {});
+    void rebind().then(finishIfRebound).catch(() => {});
   }, backoffMs(failedRebinds, Math.max(0, waitUntilMs - Date.now())));
 }
+
+/** A waiting opt-out, but not before the change of person: asking for that twice in a row helps nobody. */
+async function finishIfRebound(): Promise<void> {
+  if (!(await get<string>(KEYS.rebindPending))) await finishOptOut();
+}
+
+/** A change of person and an opt-out the server has not heard of. */
+export const finishWhatIsLeft = (): Promise<void> => finishRebind().then(finishIfRebound);
 
 /**
  * True once the server confirmed the last change of person, asking it now when it has not. Until then it
