@@ -111,6 +111,7 @@ export function setSecret(installationId: string, deviceSecret: string): Promise
 export function setInstallation(installationId: string, deviceSecret: string): Promise<unknown> {
   return tx(KV_STORE, 'readwrite', (s) => {
     s.delete(KEYS.renewing);
+    s.delete(KEYS.renewingSecret);
     s.put(installationId, KEYS.installationId);
     return s.put(deviceSecret, KEYS.deviceSecret);
   });
@@ -141,6 +142,33 @@ export function addEvent(
 
 export function allEvents(store: QueueStore): Promise<PendingEvent[]> {
   return tx<PendingEvent[]>(store, 'readonly', (s) => s.getAll());
+}
+
+/**
+ * The next events to send, at most `max`. After a request without an answer the same ones again, in
+ * whichever tab, so that it carries the same key and the server knows it.
+ */
+export async function nextBatch(max: number): Promise<PendingEvent[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const both = db.transaction([KV_STORE, QUEUE.events], 'readwrite');
+    const kv = both.objectStore(KV_STORE);
+    const last = kv.get(KEYS.eventBatch) as IDBRequest<number | undefined>;
+    const queued = both.objectStore(QUEUE.events).getAll(null, max) as IDBRequest<PendingEvent[]>;
+    let batch: PendingEvent[] = [];
+    queued.onsuccess = () => {
+      const unanswered = queued.result.filter((event) => event.id! <= (last.result ?? 0));
+      batch = unanswered.length ? unanswered : queued.result;
+      if (batch.length) kv.put(batch[batch.length - 1]!.id, KEYS.eventBatch);
+    };
+    both.oncomplete = () => resolve(batch);
+    both.onabort = () => reject(both.error);
+  });
+}
+
+/** Up to and including `lastId`, in one step: half a batch would get another key. */
+export function removeEvents(store: QueueStore, lastId: number): Promise<unknown> {
+  return tx(store, 'readwrite', (s) => s.delete(IDBKeyRange.upperBound(lastId)));
 }
 
 export function removeEvent(store: QueueStore, id: number): Promise<unknown> {
@@ -178,8 +206,9 @@ export const KEYS = {
   deviceSecret: 'device_secret',
   /** When this browser last tried to become a new installation. */
   renewedAt: 'renewed_at',
-  /** Id of a new installation the server has not answered for yet. */
+  /** Id of a new installation the server has not answered for yet, and its secret if a repeat brought it. */
   renewing: 'renewing',
+  renewingSecret: 'renewing_secret',
   /** The anonymous id this browser still has to be registered with. */
   rebindPending: 'rebind_pending',
   /** `{ anonymousId, event }`: registered with that id, and the queued event that has to follow. */
@@ -195,6 +224,10 @@ export const KEYS = {
   vapidKeyVersion: 'vapid_key_version',
   endpoint: 'endpoint',
   subscriptionStatus: 'subscription_status',
+  /** `{ id, left }`: an opt-out the server has not heard of, and whether its person has left since. */
+  optOut: 'opt_out',
+  /** Id of the last event in the request that was sent last. */
+  eventBatch: 'event_batch',
   installReported: 'install_reported',
   sessionStartedAt: 'session_started_at',
   backgroundedAt: 'backgrounded_at',
@@ -255,6 +288,10 @@ export async function rotateAnonymousId(next: Record<string, string | undefined>
   const minted = crypto.randomUUID();
   await tx(KV_STORE, 'readwrite', (s) => {
     for (const key of OF_THE_PERSON) s.delete(key);
+    const optOut = s.get(KEYS.optOut) as IDBRequest<OptOut | undefined>;
+    optOut.onsuccess = () => {
+      if (optOut.result) s.put({ ...optOut.result, left: true }, KEYS.optOut);
+    };
     for (const [key, value] of Object.entries(next)) if (value) s.put(value, key);
     s.put(minted, KEYS.rebindPending);
     return s.put(minted, KEYS.anonymousId);
@@ -299,6 +336,21 @@ export function settleReload(event: number): Promise<unknown> {
   return change<number>(KEYS.reloadAfter, (due, s) => {
     if (due === event) s.delete(KEYS.reloadAfter);
   });
+}
+
+export interface OptOut {
+  id: string;
+  left?: boolean;
+}
+
+/** Not when the user said something else since. True when it was this one. */
+export async function dropOptOut(id: string | undefined): Promise<boolean> {
+  let same = false;
+  await change<OptOut>(KEYS.optOut, (stored, s) => {
+    same = stored?.id === id;
+    if (same) s.delete(KEYS.optOut);
+  });
+  return same;
 }
 
 /** The server confirmed a registration with `sent`. If the id changed meanwhile, it needs another one. */
