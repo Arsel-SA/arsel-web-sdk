@@ -179,9 +179,9 @@ revocation is **server-side and non-resurrectable**: a later registration of the
 does not undo it, and re-opt-in is an explicit, separate act on the backend. Wire it to your
 notification-preferences UI, never to logout (that's [`reset()`](#reset)).
 
-Returns `false` when this browser never completed a push registration — there is nothing to
-revoke — or the request failed. A failed one is kept and sent when the network is back or on the next
-page load. Until then the SDK does not subscribe the browser again by itself; an accepted
+Returns `false` when this browser is not registered yet, or the request failed. The opt-out is then kept
+and sent once the browser is registered and the network is back, or on a later page load. If the browser
+needs a new device secret first, that can take up to an hour. Until then the SDK does not subscribe the browser again by itself; an accepted
 [`promptForPush()`](#promptforpush) takes the opt-out back.
 
 ---
