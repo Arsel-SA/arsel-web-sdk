@@ -145,9 +145,11 @@ The queue drains oldest-first, in batches of up to **50 events per request**, an
 - **dedupes retries**: every event gets a persisted idempotency key at enqueue, every request an
   `Idempotency-Key` derived from its members, so a request that landed but timed out on the way
   back is deduplicated by the backend (24-hour window) instead of double-counted;
+- **repeats a batch unchanged** when no answer came, also from another tab or after a reload, so it
+  carries the same key. Newer events go out after it;
 - **re-reads after each pass**, so anything enqueued while it was on the network goes out in the
   same drain;
-- **runs one drain at a time**. Concurrent drains would send every event twice.
+- **runs one drain at a time** in each tab.
 
 ### Retry policy
 
@@ -156,7 +158,7 @@ The queue drains oldest-first, in batches of up to **50 events per request**, an
 | `2xx` | delivered |
 | `408`, `429`, `5xx` | retryable — kept, retried later |
 | `404` | retryable — an org whose channel isn't switched on yet answers this, and giving up would strand a browser that would have worked tomorrow |
-| no response (offline, DNS, TLS) | retryable |
+| no response (offline, DNS, TLS, or none within 30 seconds) | retryable |
 | any other `4xx` | permanent — dropped |
 
 A drain is triggered by `track()`, by `init()`, by `flushNow()`, by the browser coming back

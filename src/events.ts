@@ -2,11 +2,11 @@ import {
   KEYS,
   QUEUE,
   addEvent,
-  allEvents,
   anonymousId,
   externalId as storedExternalId,
   get,
-  removeEvent,
+  nextBatch,
+  removeEvents,
 } from './store';
 import type { PendingEvent } from './store';
 import { backoffMs } from './retry';
@@ -181,17 +181,25 @@ function scheduleRetry(retryAfterMs: number | null): void {
 /**
  * Deliver everything queued, oldest first.
  *
- * Serialised, because two concurrent drains would both read the same rows and
- * send each event twice. A caller arriving mid-drain gets the in-flight promise
- * rather than a silent no-op, so `await flush()` actually means "delivered".
+ * One drain at a time. A caller arriving mid-drain gets the in-flight promise, which then looks at the
+ * queue once more: its event may have been saved after the last look.
  */
 export function flush(): Promise<void> {
-  if (inFlight) return inFlight;
-  inFlight = drain().finally(() => {
-    inFlight = null;
-  });
+  again = true;
+  inFlight ??= (async () => {
+    try {
+      while (again) {
+        again = false;
+        await drain();
+      }
+    } finally {
+      inFlight = null;
+    }
+  })();
   return inFlight;
 }
+
+let again = false;
 
 /**
  * Deterministic per batch: an identical batch resent after a timeout carries
@@ -237,42 +245,39 @@ async function drain(): Promise<void> {
   // Re-reads until the queue is empty: anything enqueued while we were on the
   // network would otherwise sit there until the next unrelated trigger.
   for (;;) {
-    const pending = await allEvents(QUEUE.events);
-    if (pending.length === 0) return;
+    const batch = await nextBatch(MAX_BATCH);
+    if (batch.length === 0) return;
 
-    for (let i = 0; i < pending.length; i += MAX_BATCH) {
-      const batch = pending.slice(i, i + MAX_BATCH);
-      const items = batch.map(
-        (event) => JSON.parse(event.body) as Record<string, unknown>,
-      );
-      const response = await post(
-        baseUrl,
-        EVENTS_PATH,
-        batch.length === 1 ? items[0] : { events: items },
-        {
-          Authorization: `Bearer ${clientKey}`,
-          'Idempotency-Key': batchKey(batch),
-        },
-      );
-      // Stop at the first retryable failure rather than skipping past it — a
-      // later batch overtaking an earlier one would reorder a user's history.
-      // The whole batch retries under the same key, so a request that landed
-      // but timed out on the way back dedupes instead of double-counting.
-      if (response.result === RESULT.retryable) {
-        scheduleRetry(response.retryAfterMs);
-        return;
-      }
-      // Success or permanent: either way it is settled. A 4xx will never
-      // succeed on a retry, and holding it would wedge everything behind it.
-      if (response.result === RESULT.success) {
-        // A batch landed, so the backend is taking traffic again.
-        noteDelivered();
-      } else {
-        reportPermanentDrop(items, response.code, response.body);
-      }
-      for (const event of batch) {
-        if (event.id !== undefined) await removeEvent(QUEUE.events, event.id);
-      }
+    const items = batch.map((event) => JSON.parse(event.body) as Record<string, unknown>);
+    const response = await post(
+      baseUrl,
+      EVENTS_PATH,
+      batch.length === 1 ? items[0] : { events: items },
+      {
+        Authorization: `Bearer ${clientKey}`,
+        'Idempotency-Key': batchKey(batch),
+      },
+    );
+    // Stop at the first retryable failure rather than skipping past it — a
+    // later batch overtaking an earlier one would reorder a user's history.
+    if (response.result === RESULT.retryable) {
+      scheduleRetry(response.retryAfterMs);
+      return;
+    }
+    // Success or permanent: either way it is settled. A 4xx will never
+    // succeed on a retry, and holding it would wedge everything behind it.
+    try {
+      await removeEvents(QUEUE.events, batch[batch.length - 1]!.id!);
+    } catch {
+      // A disk too full to delete from: the same batch comes again, so not at once.
+      scheduleRetry(null);
+      return;
+    }
+    if (response.result === RESULT.success) {
+      // A batch landed, so the backend is taking traffic again.
+      noteDelivered();
+    } else {
+      reportPermanentDrop(items, response.code, response.body);
     }
   }
 }

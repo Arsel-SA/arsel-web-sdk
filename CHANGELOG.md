@@ -28,6 +28,15 @@ No public function changed, so existing code builds as it is.
   once an hour. *To upgrade:* if you store
   it on your server, send `(await Arsel.diagnostics()).installationId` again on each visit.
 - **A blank `externalId` counts as not given.** *To upgrade:* call `reset()` to log somebody out.
+- **An `optOut()` that could not be sent is kept** and sent when the network is back or on the next page
+  load. It still returns `false`. An accepted `promptForPush()` takes it back. After a logout it is dropped
+  if the server refuses it or the device secret is lost.
+- **`optOut()` counts in a browser that was never registered.** It is sent after the first registration, and
+  a later `promptForPush()` returns `false`.
+- **A logout or change of person in one tab reaches the other open tabs:** they take the last person's
+  in-app message and chat away too.
+- **`screen()` follows the rules of `track()`:** before `init()` it is kept and sent later, after a refused
+  `init()` it records nothing.
 
 ### Added
 
@@ -95,6 +104,10 @@ No public function changed, so existing code builds as it is.
   registers again, at most once an hour, unless it opted out of push and has no push subscription left.
 - **`identify()` and `reset()` apply in the order they are called,** so a `track()` right after one needs no
   `await` in between.
+- **Events could be counted twice** when two tabs sent them at once, or when a page closed before the
+  answer came and more events followed.
+- **A request without an answer held up everything behind it.** It is now given up after 30 seconds and
+  tried again later.
 - **A batch of events over 64 KiB blocked the queue.** Browsers refuse `keepalive` requests of that size, so
   it is sent without.
 

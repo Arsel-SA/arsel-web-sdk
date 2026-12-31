@@ -82,24 +82,14 @@ export async function post<T = unknown>(
   headers: Record<string, string> = {},
   authenticated = false,
 ): Promise<Response<T>> {
-  let response: globalThis.Response;
   const payload = JSON.stringify(body);
-  try {
-    response = await fetch(baseUrl + path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...SDK_HEADER, ...headers },
-      body: payload,
-      // The SDK never relies on cookies, and sending them would attach a
-      // first-party session to a cross-origin call for no reason.
-      credentials: 'omit',
-      // Browsers refuse a larger one, which would block the queue for good.
-      keepalive: new TextEncoder().encode(payload).length <= KEEPALIVE_MAX_BYTES,
-    });
-  } catch {
-    await record(path, CODE_NO_RESPONSE);
-    return noResponse();
-  }
-  return settled<T>(path, response, authenticated);
+  return request<T>(baseUrl, path, authenticated, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...SDK_HEADER, ...headers },
+    body: payload,
+    // Browsers refuse a larger one, which would block the queue for good.
+    keepalive: new TextEncoder().encode(payload).length <= KEEPALIVE_MAX_BYTES,
+  });
 }
 
 /**
@@ -165,18 +155,44 @@ export async function getJson<T>(
   authenticated = false,
   init: RequestInit = {},
 ): Promise<Response<T>> {
-  let response: globalThis.Response;
-  try {
-    response = await fetch(baseUrl + path, {
-      ...init,
-      credentials: 'omit',
-      headers: { ...SDK_HEADER, ...headers },
-    });
-  } catch {
-    await record(path, CODE_NO_RESPONSE);
-    return noResponse();
-  }
-  // A 304 carries no body at all, and a non-JSON error page is not worth
-  // throwing over — the status is what the caller branches on.
-  return settled<T>(path, response, authenticated);
+  return request<T>(baseUrl, path, authenticated, { ...init, headers: { ...SDK_HEADER, ...headers } });
+}
+
+/** The queue and the registrations wait for an answer, so a request without one is given up. */
+const ANSWER_TIMEOUT_MS = 30_000;
+/** What a server that errors or does not answer is left alone for. */
+export const SERVER_ERROR_WAIT_MS = 5_000;
+
+async function request<T>(
+  baseUrl: string,
+  path: string,
+  authenticated: boolean,
+  init: RequestInit,
+): Promise<Response<T>> {
+  const timeout = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<Response<T>>((resolve) => {
+    timer = setTimeout(() => {
+      resolve({ ...noResponse<T>(), retryAfterMs: SERVER_ERROR_WAIT_MS });
+      timeout.abort();
+    }, ANSWER_TIMEOUT_MS);
+  });
+  const answer = async (): Promise<Response<T>> => {
+    try {
+      const response = await fetch(baseUrl + path, {
+        ...init,
+        // The SDK never relies on cookies, and sending them would attach a
+        // first-party session to a cross-origin call for no reason.
+        credentials: 'omit',
+        signal: timeout.signal,
+      });
+      // A 304 carries no body at all, and a non-JSON error page is not worth
+      // throwing over — the status is what the caller branches on.
+      return await settled<T>(path, response, authenticated);
+    } catch {
+      await record(path, CODE_NO_RESPONSE);
+      return noResponse();
+    }
+  };
+  return Promise.race([answer(), late]).finally(() => clearTimeout(timer));
 }

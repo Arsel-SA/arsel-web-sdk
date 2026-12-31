@@ -40,6 +40,7 @@ async function enqueueOffline(names: string[]) {
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
   for (const name of names) await enqueue(name, {});
   await flush().catch(() => {}); // join any in-flight drain before swapping fetch
+  await set(KEYS.eventBatch, null); // queued, as if none was tried yet
   // Those failed sends armed the real backoff gate. The helper's job is to
   // leave events queued, not to leave the SDK mid-retry, so clear it.
   resetRetryPacing();

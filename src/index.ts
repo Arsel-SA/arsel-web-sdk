@@ -15,6 +15,7 @@ import type { ViewHandle } from './inapp-view';
 import { hasDeviceIdentity, reportInstall } from './install';
 import * as push from './push';
 import * as session from './session';
+import * as tabs from './tabs';
 import {
   KEYS,
   QUEUE,
@@ -83,6 +84,17 @@ interface BufferedEvent {
 let preInitBuffer: BufferedEvent[] = [];
 let preInitOverflowWarned = false;
 
+function buffer(name: string, properties: EventProperties): void {
+  if (preInitBuffer.length < PRE_INIT_BUFFER_MAX) {
+    preInitBuffer.push({ name, properties, timestampMs: Date.now() });
+  } else if (!preInitOverflowWarned) {
+    preInitOverflowWarned = true;
+    console.warn(
+      `[arsel] more than ${PRE_INIT_BUFFER_MAX} events tracked before init() — dropping the rest. Call init() earlier.`,
+    );
+  }
+}
+
 function attachFlushTriggers(): void {
   // The service worker relays the reserved arsel_iam_sync push. Inert today —
   // nothing on the backend emits it — but wired so the day it does, an open tab
@@ -99,7 +111,7 @@ function attachFlushTriggers(): void {
     window.addEventListener('online', () => {
       void flush().catch(() => {});
       void inapp.flushBeacons().catch(() => {});
-      void push.finishRebind().catch(() => {});
+      void push.finishWhatIsLeft().catch(() => {});
       void push.reloadSoon().catch(() => {});
     });
     // visibilitychange does not fire on a real close, and unload is unreliable
@@ -113,7 +125,7 @@ function attachFlushTriggers(): void {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         void flush().catch(() => {});
-        void push.finishRebind().catch(() => {});
+        void push.finishWhatIsLeft().catch(() => {});
         void push.reloadSoon().catch(() => {});
         // Refresh is driven by visibility and the bundle's own TTL — never a
         // timer. The endpoint is throttled per org but not per device.
@@ -210,6 +222,7 @@ export function init(config: ArselConfig): Promise<void> {
       await enqueue(event.name, event.properties, event.timestampMs);
     }
 
+    await tabs.watch(personChangedElsewhere);
     push.onReload(async (settled) => {
       const [messages, thread] = await Promise.all([inapp.load(settled), chat.reload()]);
       if (openHeld && messages) await openSession(settled);
@@ -271,7 +284,7 @@ export function init(config: ArselConfig): Promise<void> {
     void flush().catch(() => {});
     // Silent: it only acts if the org rotated its keys, and permission is
     // already granted in that case.
-    void push.finishRebind().then(push.sendOwedIdentity).then(push.reconcile).catch(() => {});
+    void push.finishWhatIsLeft().then(push.sendOwedIdentity).then(push.reconcile).catch(() => {});
     log(`initialized (sdk ${SDK_VERSION})`);
   })();
   return ready;
@@ -301,16 +314,7 @@ export async function track(
     return;
   }
   if (!ready) {
-    if (preInitBuffer.length >= PRE_INIT_BUFFER_MAX) {
-      if (!preInitOverflowWarned) {
-        preInitOverflowWarned = true;
-        console.warn(
-          `[arsel] more than ${PRE_INIT_BUFFER_MAX} events tracked before init() — dropping the rest. Call init() earlier.`,
-        );
-      }
-      return;
-    }
-    preInitBuffer.push({ name: trimmed, properties, timestampMs: Date.now() });
+    buffer(trimmed, properties);
     return;
   }
   await ready;
@@ -338,7 +342,12 @@ export async function screen(
     log('screen() called with a blank name — ignoring');
     return;
   }
+  if (!ready) {
+    buffer(SCREEN_EVENT, { ...properties, screen_name: trimmed });
+    return;
+  }
   await ready;
+  if (!started()) return;
   await inOrder(() => enqueue(SCREEN_EVENT, { ...properties, screen_name: trimmed }));
   inapp.observe('SCREEN_VIEW', trimmed, properties);
 }
@@ -438,6 +447,8 @@ export async function reset(): Promise<void> {
 }
 
 let openHeld = false;
+/** How often this page changed the person. */
+let changesHere = 0;
 
 /** Shows an app-open message, once those of the person are here: `settled`, or nothing is left to wait for. */
 async function openSession(settled = false): Promise<void> {
@@ -449,7 +460,28 @@ async function openSession(settled = false): Promise<void> {
 /** Everything about the person that is stored or shown here, for `next`. No network, so nothing of it outlives this. */
 async function forgetPerson(next?: Record<string, string | undefined>): Promise<void> {
   await inapp.dropBeacons();
-  await rotateAnonymousId(next);
+  tabs.announce(await rotateAnonymousId(next));
+  changesHere += 1;
+  await clearShown();
+}
+
+/** Another tab logged out or signed somebody else in. */
+async function personChangedElsewhere(): Promise<void> {
+  await clearShown();
+  if (typeof document === 'undefined') return;
+  if (document.visibilityState !== 'visible') {
+    // Asks when it is looked at. In-app messages do so anyway.
+    document.addEventListener('visibilitychange', resumeChat, { once: true });
+    return;
+  }
+  resumeChat();
+  await inapp.load();
+}
+
+const resumeChat = (): void => void chat.resume().catch(() => {});
+
+/** What this tab holds and shows of the last person. */
+async function clearShown(): Promise<void> {
   inapp.cancelPending();
   shown?.close('expired');
   shown = null;
@@ -465,15 +497,43 @@ async function forgetPerson(next?: Record<string, string | undefined>): Promise<
  * registration of the same installation does not undo it. Re-opt-in is an
  * explicit, separate act on the backend.
  *
- * Returns false when this browser never completed a push registration (there
- * is nothing to revoke) or the request failed.
+ * Returns false when this browser is not registered yet or the request failed.
+ * The opt-out is then kept and sent later, unless {@link promptForPush} is
+ * accepted first. After a logout it is dropped if the server refuses it or the
+ * device secret is lost.
  */
 export async function optOut(): Promise<boolean> {
+  const call = optOutOnce();
+  newestOptOut = call;
+  const { sent, person } = await call;
+  if (sent || newestOptOut === call) return sent;
+  // A newer call of the same person took its place.
+  const newer = await newestOptOut;
+  return newer.person === person && newer.sent;
+}
+
+let newestOptOut: ReturnType<typeof optOutOnce> | null = null;
+
+async function optOutOnce(): Promise<{ sent: boolean; person: string | null }> {
+  if (!started()) return { sent: false, person: null };
+  // Before init() is waited for: the page may close first. Not awaited, so what is called next stays behind it.
+  const id = crypto.randomUUID();
+  const changesBefore = changesHere;
+  const noted = push.noteOptOut(id);
   await ready;
-  if (!started()) return false;
-  const revoked = await push.optOut();
-  log(revoked ? 'push opt-out recorded' : 'push opt-out not sent — no registration to revoke');
-  return revoked;
+  if (!started()) return { sent: false, person: null };
+  const person = await inOrder(async () => {
+    // Again only after a reset() called before it, when it is the next person's. Another tab may have sent it
+    // or taken it back by now. One that cannot be stored has to go before the person can change.
+    if (!(await noted) || changesBefore !== changesHere) {
+      if (!(await push.noteOptOut(id))) await push.finishOptOut({ id });
+    }
+    return anonymousId();
+  });
+  await push.finishOptOut();
+  const sent = push.sentOptOuts.has(id);
+  log(sent ? 'push opt-out recorded' : 'push opt-out not sent yet');
+  return { sent, person };
 }
 
 /**
@@ -481,10 +541,11 @@ export async function optOut(): Promise<boolean> {
  * on page load.
  *
  * Returns false when the user declines, the browser has no support, or the org
- * does not have the web channel switched on. Declining is a normal outcome, not an
- * error: the contact and its events exist either way.
+ * does not have the web channel switched on, or while an {@link optOut} stands. Declining
+ * is a normal outcome, not an error: the contact and its events exist either way.
  */
 export async function promptForPush(): Promise<boolean> {
+  const asked = await push.waitingOptOut();
   await ready;
   if (!started()) return false;
   if (!push.isSupported()) return false;
@@ -500,7 +561,7 @@ export async function promptForPush(): Promise<boolean> {
     log(`notification permission: ${permission}`);
     return false;
   }
-  return push.subscribe();
+  return push.subscribe(asked);
 }
 
 /**

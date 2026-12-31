@@ -100,7 +100,7 @@ Records a screen or page view as one `arsel.screen_view` event, with `name` in `
 reaches segments and automations like any event, and it is the trigger for `SCREEN_VIEW` in-app
 messages. Not recorded automatically — in a single-page app, call it on each route change. Don't
 also `track()` the same view: the backend treats a screen view and a custom event as different
-trigger types. A blank name is ignored.
+trigger types. A blank name is ignored. Before `init()` it is kept and sent later, as with `track()`.
 
 ```js
 router.afterEach((to) => Arsel.screen(String(to.name ?? to.path)));
@@ -179,8 +179,11 @@ revocation is **server-side and non-resurrectable**: a later registration of the
 does not undo it, and re-opt-in is an explicit, separate act on the backend. Wire it to your
 notification-preferences UI, never to logout (that's [`reset()`](#reset)).
 
-Returns `false` when this browser never completed a push registration — there is nothing to
-revoke — or the request failed.
+Returns `false` when this browser is not registered yet, or the request failed. The opt-out is then kept
+and sent once the browser is registered and the network is back, or on a later page load. If the browser
+needs a new device secret first, that can take up to an hour. Until then the SDK does not subscribe the
+browser again by itself; an accepted [`promptForPush()`](#promptforpush) takes the opt-out back. After a
+logout, an opt-out that was not sent yet is dropped if the server refuses it or the device secret is lost.
 
 ---
 
@@ -193,8 +196,9 @@ promptForPush(): Promise<boolean>
 Requests notification permission and subscribes. **Call from a click**, never on page load.
 
 Returns `true` only if permission was granted *and* the subscription registered with Arsel.
-`false` means: the user declined, the browser doesn't support push, or the org's web channel isn't
-configured. None of those are errors.
+`false` means: the user declined, the browser doesn't support push, the org's web channel isn't
+configured, or an [`optOut()`](#optout) stands, including one made before the first registration and sent
+since. None of those are errors.
 
 The service worker is verified **before** the prompt: a missing `serviceWorkerPath`, a failed
 registration, or a worker that never activates fails fast with a `console.error` saying why,
@@ -245,8 +249,8 @@ Delivers everything queued now, instead of on the next natural drain. Resolves w
 empty or hits a retryable failure. Useful before redirecting to an external payment page, and in
 tests. Not needed in normal operation.
 
-Serialised: calling it while a drain is in flight returns that drain's promise rather than starting a
-second one.
+Serialised: calling it while a drain is in flight joins that drain, which looks at the queue once more
+before it ends.
 
 ---
 
