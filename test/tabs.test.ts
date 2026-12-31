@@ -294,4 +294,22 @@ describe('a new installation', () => {
       [id, undefined], ['inst', ENDPOINT], [id, ENDPOINT],
     ]);
   });
+
+  it('whose secret was lost on the way is replaced an hour later, and an opt-out made meanwhile is sent then', async () => {
+    await lostSecret();
+    respond = (path, body) => {
+      const answer = server(path, body);
+      return path.endsWith(REGISTER) && body.installationId !== 'inst' ? offline() : answer;
+    };
+    const sdk = await page({ serviceWorkerPath: '/sw.js', inApp: true });
+    respond = server;
+    expect(await sdk.optOut()).toBe(false);
+    expect(sentTo('/unsubscribe')).toHaveLength(0);
+
+    await store.set(store.KEYS.renewedAt, Date.now() - 61 * 60_000);
+    await page({ serviceWorkerPath: '/sw.js', inApp: true });
+    await vi.waitFor(() => expect(sentTo('/unsubscribe')).toHaveLength(1));
+    await expectOne();
+    expect(sentTo('/unsubscribe')[0]!.body.installationId).toBe(pushesTo);
+  });
 });

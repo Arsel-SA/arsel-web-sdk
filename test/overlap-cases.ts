@@ -77,7 +77,7 @@ class Server {
     const next = {
       person: body.anonymousId ?? row?.person,
       endpoint: body.endpoint ?? row?.endpoint,
-      revoked: row?.revoked ?? holder?.[1].revoked ?? false,
+      revoked: row?.revoked ?? false,
       secret: row?.secret ?? `secret-of-${id}`,
     };
     this.rows.set(id, next);
