@@ -144,6 +144,9 @@ export function allEvents(store: QueueStore): Promise<PendingEvent[]> {
   return tx<PendingEvent[]>(store, 'readonly', (s) => s.getAll());
 }
 
+/** Id of the last event in a batch that could not be stored. */
+let unsavedEnd = 0;
+
 /**
  * The next events to send, at most `max`. After a request without an answer the same ones again, in
  * whichever tab, so that it carries the same key and the server knows it.
@@ -157,12 +160,17 @@ export async function nextBatch(max: number): Promise<PendingEvent[]> {
     const queued = both.objectStore(QUEUE.events).getAll(null, max) as IDBRequest<PendingEvent[]>;
     let batch: PendingEvent[] = [];
     queued.onsuccess = () => {
-      const unanswered = queued.result.filter((event) => event.id! <= (last.result ?? 0));
+      const unanswered = queued.result.filter((event) => event.id! <= Math.max(last.result ?? 0, unsavedEnd));
       batch = unanswered.length ? unanswered : queued.result;
       if (batch.length) kv.put(batch[batch.length - 1]!.id, KEYS.eventBatch);
     };
     both.oncomplete = () => resolve(batch);
-    both.onabort = () => reject(both.error);
+    both.onabort = () => {
+      if (!batch.length) return reject(both.error);
+      // Full storage. Sending is what frees some, so this page remembers the batch.
+      unsavedEnd = batch[batch.length - 1]!.id!;
+      resolve(batch);
+    };
   });
 }
 
