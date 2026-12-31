@@ -100,7 +100,7 @@ Records a screen or page view as one `arsel.screen_view` event, with `name` in `
 reaches segments and automations like any event, and it is the trigger for `SCREEN_VIEW` in-app
 messages. Not recorded automatically — in a single-page app, call it on each route change. Don't
 also `track()` the same view: the backend treats a screen view and a custom event as different
-trigger types. A blank name is ignored.
+trigger types. A blank name is ignored. Before `init()` it is kept and sent later, as with `track()`.
 
 ```js
 router.afterEach((to) => Arsel.screen(String(to.name ?? to.path)));
@@ -180,7 +180,9 @@ does not undo it, and re-opt-in is an explicit, separate act on the backend. Wir
 notification-preferences UI, never to logout (that's [`reset()`](#reset)).
 
 Returns `false` when this browser never completed a push registration — there is nothing to
-revoke — or the request failed.
+revoke — or the request failed. A failed one is kept and sent when the network is back or on the next
+page load. Until then the SDK does not subscribe the browser again by itself; an accepted
+[`promptForPush()`](#promptforpush) takes the opt-out back.
 
 ---
 
@@ -245,8 +247,8 @@ Delivers everything queued now, instead of on the next natural drain. Resolves w
 empty or hits a retryable failure. Useful before redirecting to an external payment page, and in
 tests. Not needed in normal operation.
 
-Serialised: calling it while a drain is in flight returns that drain's promise rather than starting a
-second one.
+Serialised: calling it while a drain is in flight joins that drain, which looks at the queue once more
+before it ends.
 
 ---
 
